@@ -2009,14 +2009,14 @@ async def test_analytics_model_has_occupancy_sensors_false(ws_hass, store, conne
 
 
 def test_register_websocket_commands(hass):
-    """async_register_websocket_commands registers all 15 commands."""
+    """async_register_websocket_commands registers all 16 commands."""
     from unittest.mock import patch
 
     from custom_components.roommind.websocket_api import async_register_websocket_commands
 
     with patch("custom_components.roommind.websocket_api.websocket_api.async_register_command") as mock_reg:
         async_register_websocket_commands(hass)
-        assert mock_reg.call_count == 15
+        assert mock_reg.call_count == 16
 
 
 @pytest.mark.asyncio
@@ -4432,3 +4432,41 @@ async def test_save_settings_compressor_master_not_roommind_itself(ws_hass, stor
     )
     await _save_settings(ws_hass, connection, validated)
     assert connection.send_error.call_args[0][1] == "invalid_master_entity"
+
+
+@pytest.mark.asyncio
+async def test_heating_analysis_returns_rooms_and_flow(ws_hass, store, connection):
+    from unittest.mock import MagicMock
+
+    from custom_components.roommind.websocket_api import websocket_heating_analysis
+
+    await store.async_load()
+    await store.async_save_room("bedroom", {"devices": [{"entity_id": "climate.trv1", "type": "trv", "role": "auto"}]})
+    await store.async_save_settings(
+        {
+            "compressor_groups": [
+                {"id": "g1", "name": "Oil", "members": ["climate.trv1"], "release_entity": "input_boolean.b"}
+            ]
+        }
+    )
+    coordinator = MagicMock()
+    coordinator.history_store = None
+    coordinator.get_flow_samples.return_value = [[1.0, 2.0, 60.0, 45.0], [9e12, 2.0, 60.0, 44.0]]
+    ws_hass.data[DOMAIN]["coordinator"] = coordinator
+    ws_hass.async_add_executor_job = AsyncMock()
+    msg = {"id": 5, "type": "roommind/heating/analysis", "group_id": "g1", "days": 7}
+    await websocket_heating_analysis.__wrapped__(ws_hass, connection, msg)
+    result = connection.send_result.call_args[0][1]
+    assert [r["area_id"] for r in result["rooms"]] == ["bedroom"]
+    assert result["flow_samples"] == [[9e12, 2.0, 60.0, 44.0]]
+
+
+@pytest.mark.asyncio
+async def test_heating_analysis_unknown_group(ws_hass, store, connection):
+    from custom_components.roommind.websocket_api import websocket_heating_analysis
+
+    await store.async_load()
+    await websocket_heating_analysis.__wrapped__(
+        ws_hass, connection, {"id": 6, "type": "roommind/heating/analysis", "group_id": "x", "days": 7}
+    )
+    assert connection.send_error.call_args[0][1] == "not_found"

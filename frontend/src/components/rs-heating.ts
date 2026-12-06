@@ -18,6 +18,7 @@ import type {
 import { localize } from "../utils/localize";
 import { fireSaveStatus } from "../utils/events";
 import { inputStyles } from "../styles/input-styles";
+import "./heating/rs-heating-insights";
 import {
   fetchHistory,
   onIntervals,
@@ -125,6 +126,7 @@ export class RsHeating extends LitElement {
       g.pump_entity,
       g.dhw_entity,
       g.boiler_temp_sensor,
+      g.flow_temp_sensor,
       g.oil_sensor,
     ].join("|");
     if (key !== this._historyKey) {
@@ -147,10 +149,16 @@ export class RsHeating extends LitElement {
           g.pump_entity ?? "",
           g.dhw_entity ?? "",
           g.boiler_temp_sensor ?? "",
-          g.oil_sensor ?? "",
+          g.flow_temp_sensor ?? "",
         ],
         start,
         end,
+      );
+      // Oil and burner over 30 days: the room demand compares the last two weeks
+      const longStart = Math.min(start, end - 30 * 86_400_000);
+      Object.assign(
+        plain,
+        await fetchHistory(this.hass, [g.oil_sensor ?? "", g.burner_entity ?? ""], longStart, end),
       );
       let withAttrs: Record<string, HistoryPoint[]> = {};
       try {
@@ -199,7 +207,16 @@ export class RsHeating extends LitElement {
       ${
         g
           ? g.release_entity
-            ? html`${this._renderStatus(g)} ${this._renderAnalysis(g)} ${this._renderSettings(g)}`
+            ? html`${this._renderStatus(g)} ${this._renderAnalysis(g)}
+                <rs-heating-insights
+                  .hass=${this.hass}
+                  .group=${g}
+                  .status=${this.releaseStatus[g.id]}
+                  .history=${this._history}
+                  .rangeStart=${Date.now() - RANGE_MS[this._range]}
+                  .rangeEnd=${Date.now()}
+                ></rs-heating-insights>
+                ${this._renderSettings(g)}`
             : this._renderSettings(g)
           : nothing
       }
@@ -324,7 +341,10 @@ export class RsHeating extends LitElement {
     const stats = (eid?: string) => (eid && h[eid] ? onStats(h[eid], start, end) : null);
     const burner = stats(g.burner_entity);
     const boiler = g.boiler_temp_sensor ? numericSeries(h[g.boiler_temp_sensor] ?? []) : [];
-    const oilPoints = g.oil_sensor ? (h[g.oil_sensor] ?? []) : [];
+    // Oil history covers 30 days for the room demand; count only the range (from the reading before it)
+    const allOil = g.oil_sensor ? (h[g.oil_sensor] ?? []) : [];
+    const firstIn = allOil.findIndex((p) => p.ts >= start);
+    const oilPoints = firstIn < 0 ? allOil.slice(-1) : allOil.slice(Math.max(0, firstIn - 1));
     const nozzle = g.oil_nozzle_lph ?? 0;
     return {
       release: stats(g.release_entity),
@@ -677,6 +697,12 @@ export class RsHeating extends LitElement {
                     </div>`
                   : nothing
               }
+              ${picker(
+                "flow_temp_sensor",
+                localize("heating.flow_sensor", l),
+                localize("heating.flow_sensor_hint", l),
+                ["sensor", "input_number", "number"],
+              )}
               ${picker(
                 "burner_entity",
                 localize("heating.burner_entity", l),

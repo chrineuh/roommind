@@ -119,6 +119,7 @@ from .managers.compressor_group_manager import (
 from .managers.cover_orchestrator import CoverOrchestrator, CoverResult
 from .managers.device_setpoint_tracker import DeviceSetpointTracker
 from .managers.ekf_training_manager import EkfTrainingManager
+from .managers.flow_analyzer import FlowAnalyzer
 from .managers.head_offset_tracker import HeadOffsetTracker
 from .managers.heat_source_orchestrator import HeatSourcePlan, evaluate_heat_sources
 from .managers.humidity_manager import (
@@ -396,6 +397,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         # Compressor group management (min-run / min-off protection)
         self._compressor_manager = CompressorGroupManager()
         self._release_manager = BoilerReleaseManager()
+        self._flow = FlowAnalyzer()
         self._heating_sensor_groups: set[str] = set()
         self._arrivals = ArrivalPredictor()
         # Learned arrival per room while everyone is away, and rooms already heating up for it
@@ -537,6 +539,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             self._ac_dry.load_state(settings.get("ac_dry_state", {}))
             self._head_offsets.load_state(settings.get("ac_head_offsets", {}))
             self._release_manager.load_thermal(settings.get("boiler_thermal", {}))
+            self._flow.load_state(settings.get("flow_samples", {}))
             self._arrivals.load_state(settings.get("arrival_history", {}))
             setback_limits.load_state(settings.get("setback_limits", {}), self.hass.config.units.temperature_unit)
             self._ventilation.load_state(settings.get("ventilation_state", {}))
@@ -757,6 +760,10 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         if self._release_manager.thermal_dirty and self._thermal_save_count == 0:
             await store.async_save_settings({"boiler_thermal": self._release_manager.get_thermal_state()})
             self._release_manager.thermal_dirty = False
+        # Flow temperature samples for the heating curve (piggyback on thermal save cycle)
+        if self._flow.dirty and self._thermal_save_count == 0:
+            await store.async_save_settings({"flow_samples": self._flow.get_state()})
+            self._flow.dirty = False
 
         # Arrivals are rare; store each one right away
         if self._arrivals.dirty:
@@ -3941,6 +3948,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         """Switch each group's boiler release (input_boolean/switch) from the member rooms' heat demand."""
         groups = self._compressor_manager.get_groups()
         self._release_manager.prune({gid for gid, g in groups.items() if g.release_entity})
+        self._flow.prune({gid for gid, g in groups.items() if g.release_entity})
         if not settings.get("climate_control_active", True):
             return
         for gid, group in groups.items():
@@ -3951,6 +3959,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 if ent is None or ent.state in ("unavailable", "unknown"):
                     continue
                 demands: list[RoomHeatDemand] = []
+                heat_targets: list[float] = []
                 for area_id, rs, commanded in self._iter_member_rooms(
                     group.members, room_states, rooms_config, settings
                 ):
@@ -3961,6 +3970,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     if target is None:
                         target = rs.get("target_temp")
                     deficit = target - current if current is not None and target is not None else None
+                    if target is not None:
+                        heat_targets.append(target)
                     demands.append(
                         RoomHeatDemand(
                             area_id=area_id,
@@ -4017,6 +4028,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                         rel.reason if rel else "",
                     )
                 self._release_manager.confirm(gid, want)
+                self._observe_flow(gid, group, want, demands, heat_targets)
             except Exception:  # noqa: BLE001
                 _LOGGER.warning("Release control failed for group '%s'", group.name, exc_info=True)
 
@@ -4038,6 +4050,36 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             return float(value) > 0
         except ValueError:
             return False
+
+    def _observe_flow(
+        self,
+        gid: str,
+        group: CompressorGroupConfig,
+        released: bool,
+        demands: list[RoomHeatDemand],
+        heat_targets: list[float],
+    ) -> None:
+        """Feed the flow analysis: only while heat really goes out (released, pump not known off)."""
+        sensor = group.flow_temp_sensor or group.boiler_temp_sensor
+        flow = None
+        if sensor:
+            raw = read_sensor_value(self.hass, sensor, "global", "flow temperature")
+            if raw is not None:
+                flow = ha_temp_to_celsius(self.hass, raw, entity_id=sensor)
+        delivering = released and self._entity_is_on(group.pump_entity) is not False
+        self._flow.observe(
+            gid,
+            time.time(),
+            flow,
+            self.outdoor_temp_effective,
+            sum(heat_targets) / len(heat_targets) if heat_targets else None,
+            max((d.power for d in demands), default=0.0),
+            delivering,
+        )
+
+    def get_flow_samples(self, group_id: str) -> list[list[float | None]]:
+        """Collected [ts, outdoor, flow, recommended] samples of a boiler group."""
+        return self._flow.samples(group_id)
 
     def get_release_status(self) -> dict[str, dict]:
         """Release state per group for the panel."""
@@ -4061,6 +4103,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 "burner_on": self._entity_is_on(group.burner_entity),
                 "pump_on": self._entity_is_on(group.pump_entity),
                 "dhw_on": self._entity_is_on(group.dhw_entity),
+                **self._flow.status(gid),
             }
         return status
 

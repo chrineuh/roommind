@@ -201,6 +201,8 @@ export interface CompressorGroup {
   /** Oil meter (litres) or, without one, the burner nozzle flow to estimate consumption. */
   oil_sensor?: string;
   oil_nozzle_lph?: number;
+  /** Heating circuit flow temperature (the boiler temperature stands in without it). */
+  flow_temp_sensor?: string;
 }
 
 export interface CompressorReleaseStatus {
@@ -217,6 +219,10 @@ export interface CompressorReleaseStatus {
   burner_on?: boolean | null;
   pump_on?: boolean | null;
   dhw_on?: boolean | null;
+  flow_temp?: number | null;
+  flow_recommended?: number | null;
+  flow_samples?: number;
+  flow_curve?: { at_m10: number; at_0: number; at_10: number; slope: number } | null;
 }
 
 export type RoomFanMode = "heat" | "cool" | "both";

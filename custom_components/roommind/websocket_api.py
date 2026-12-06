@@ -1011,6 +1011,47 @@ async def websocket_get_settings(
 # ---------------------------------------------------------------------------
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "roommind/heating/analysis",
+        vol.Required("group_id"): str,
+        vol.Optional("days", default=30): vol.All(vol.Coerce(int), vol.Range(min=1, max=90)),
+    }
+)
+@websocket_api.async_response
+async def websocket_heating_analysis(
+    hass: HomeAssistant,
+    connection: ActiveConnection,
+    msg: dict,
+) -> None:
+    """Flow samples of a boiler group and the heat demand per day of its rooms."""
+    from .services.heating_analysis import room_heat_days
+
+    coordinator = _get_coordinator(hass)
+    store = hass.data[DOMAIN]["store"]
+    group = next((g for g in store.get_settings().get("compressor_groups", []) if g.get("id") == msg["group_id"]), None)
+    if group is None or coordinator is None:
+        connection.send_error(msg["id"], "not_found", "Group not found")
+        return
+    end = time.time()
+    start = end - msg["days"] * 86400
+    members = set(group.get("members", []))
+    rooms = []
+    history = coordinator.history_store
+    for area_id, room in store.get_rooms().items():
+        if room.get("is_outdoor") or not members & {d.get("entity_id", "") for d in room.get("devices", [])}:
+            continue
+        days = await hass.async_add_executor_job(room_heat_days, history, area_id, start, end) if history else []
+        rooms.append({"area_id": area_id, "name": room.get("display_name") or "", "days": days})
+    connection.send_result(
+        msg["id"],
+        {
+            "flow_samples": [s for s in coordinator.get_flow_samples(msg["group_id"]) if s[0] >= start],
+            "rooms": rooms,
+        },
+    )
+
+
 @websocket_api.websocket_command({vol.Required("type"): "roommind/presence/arrivals"})
 @callback
 def websocket_presence_arrivals(
@@ -1151,6 +1192,7 @@ def websocket_reset_boiler_learning(
                 vol.Optional("dhw_entity", default=""): str,
                 vol.Optional("oil_sensor", default=""): str,
                 vol.Optional("oil_nozzle_lph", default=0.0): vol.All(vol.Coerce(float), vol.Range(min=0, max=50)),
+                vol.Optional("flow_temp_sensor", default=""): str,
                 vol.Optional("min_rooms", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),
                 vol.Optional("start_delay_seconds", default=0): vol.All(
                     vol.Coerce(int), vol.Range(min=0, max=MAX_MASTER_DELAY_S)
@@ -1507,6 +1549,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_list_rooms)
     websocket_api.async_register_command(hass, websocket_reset_boiler_learning)
     websocket_api.async_register_command(hass, websocket_presence_arrivals)
+    websocket_api.async_register_command(hass, websocket_heating_analysis)
     websocket_api.async_register_command(hass, websocket_save_room)
     websocket_api.async_register_command(hass, websocket_delete_room)
     websocket_api.async_register_command(hass, websocket_override_set)

@@ -146,3 +146,35 @@ async def test_reset_boiler_learning(hass, mock_config_entry):
     coordinator.reset_boiler_learning("g1")
     assert coordinator._release_manager.get_thermal("g1") is None
     assert coordinator._release_manager.thermal_dirty is True
+
+
+@pytest.mark.asyncio
+async def test_flow_analysis_while_released(hass, mock_config_entry):
+    _setup(hass, temp="18.0", release_state="on", flow_temp_sensor="sensor.flow")
+    base = hass.states.get.side_effect
+    flow = MagicMock()
+    flow.state = "68.0"
+    flow.attributes = {"unit_of_measurement": "°C"}
+    hass.states.get = MagicMock(side_effect=lambda eid: flow if eid == "sensor.flow" else base(eid))
+    coordinator = _create_coordinator(hass, mock_config_entry)
+    await coordinator._async_update_data()
+    status = coordinator.get_release_status()["g1"]
+    assert status["flow_temp"] == 68.0
+    assert status["flow_recommended"] is not None
+    assert len(coordinator.get_flow_samples("g1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_flow_falls_back_to_boiler_sensor_and_waits_while_off(hass, mock_config_entry):
+    _setup(hass, temp="23.0", release_state="off", boiler_temp_sensor="sensor.boiler")
+    base = hass.states.get.side_effect
+    boiler = MagicMock()
+    boiler.state = "60.0"
+    boiler.attributes = {}
+    hass.states.get = MagicMock(side_effect=lambda eid: boiler if eid == "sensor.boiler" else base(eid))
+    coordinator = _create_coordinator(hass, mock_config_entry)
+    await coordinator._async_update_data()
+    status = coordinator.get_release_status()["g1"]
+    assert status["flow_temp"] == 60.0
+    assert status["flow_recommended"] is None  # no heat going out
+    assert coordinator.get_flow_samples("g1") == []

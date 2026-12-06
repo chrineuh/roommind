@@ -64,6 +64,8 @@ class CompressorGroupConfig:
     dhw_entity: str = ""
     oil_sensor: str = ""
     oil_nozzle_lph: float = 0.0
+    # Flow temperature of the heating circuit; the boiler temperature stands in without it
+    flow_temp_sensor: str = ""
     # The master runs only while at least this many member rooms want its action
     min_rooms: int = 1
     # A wanted switch must hold this long before the master follows: on (start delay), off (run-on)
@@ -147,6 +149,7 @@ class CompressorGroupManager:
                 dhw_entity=g.get("dhw_entity", ""),
                 oil_sensor=g.get("oil_sensor", ""),
                 oil_nozzle_lph=g.get("oil_nozzle_lph", 0.0),
+                flow_temp_sensor=g.get("flow_temp_sensor", ""),
                 min_rooms=max(1, int(g.get("min_rooms", 1) or 1)),
                 start_delay_seconds=float(g.get("start_delay_seconds", 0) or 0),
                 run_on_seconds=float(g.get("run_on_seconds", 0) or 0),

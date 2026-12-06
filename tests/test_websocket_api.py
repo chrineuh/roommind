@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -32,15 +33,15 @@ from custom_components.roommind.websocket_api import (
 # factory on the mock hass object.
 _list_rooms = websocket_list_rooms.__wrapped__
 _save_room = websocket_save_room.__wrapped__
-_delete_room = websocket_delete_room.__wrapped__
+_delete_room = websocket_delete_room.__wrapped__.__wrapped__
 _override_set = websocket_override_set.__wrapped__
 _override_clear = websocket_override_clear.__wrapped__
 _get_settings = websocket_get_settings.__wrapped__
-_save_settings = websocket_save_settings.__wrapped__
-_thermal_reset = websocket_thermal_reset.__wrapped__
-_thermal_reset_all = websocket_thermal_reset_all.__wrapped__
+_save_settings = websocket_save_settings.__wrapped__.__wrapped__
+_thermal_reset = websocket_thermal_reset.__wrapped__.__wrapped__
+_thermal_reset_all = websocket_thermal_reset_all.__wrapped__.__wrapped__
 _get_analytics = websocket_get_analytics.__wrapped__
-_get_diagnostics = websocket_get_diagnostics.__wrapped__
+_get_diagnostics = websocket_get_diagnostics.__wrapped__.__wrapped__
 _covers_clear_override = websocket_covers_clear_override.__wrapped__
 
 
@@ -66,13 +67,15 @@ async def test_list_rooms_empty(ws_hass, store, connection):
     await store.async_load()
 
     msg = {"id": 1, "type": "roommind/rooms/list"}
-    await _list_rooms(ws_hass, connection, msg)
+    with patch("custom_components.roommind.websocket_api.time.time", return_value=1_700_000_000.0):
+        await _list_rooms(ws_hass, connection, msg)
 
     connection.send_result.assert_called_once_with(
         1,
         {
             "rooms": {},
             "rooms_without_area": [],
+            "server_time": 1_700_000_000.0,
             "outdoor_temp": None,
             "outdoor_humidity": None,
             "vacation_active": False,
@@ -81,12 +84,17 @@ async def test_list_rooms_empty(ws_hass, store, connection):
             "hidden_rooms": [],
             "room_order": [],
             "group_by_floor": False,
+            "floor_order": [],
+            "ha_floor_order": [],
             "control_mode": "mpc",
             "climate_control_active": True,
             "presence_enabled": False,
+            "price_entity": "",
+            "price_status": None,
             "presence_persons": [],
             "presence_away_action": "eco",
             "presence_clears_override": False,
+            "presence_ends_override": False,
             "schedule_off_action": "eco",
             "anyone_home": True,
             "valve_protection_enabled": False,
@@ -98,6 +106,9 @@ async def test_list_rooms_empty(ws_hass, store, connection):
             "coil_dry_drain_minutes": 0,
             "compressor_groups": [],
             "compressor_release": {},
+            "mold_detection_enabled": False,
+            "mold_prevention_enabled": False,
+            "mold_prevention_intensity": "medium",
         },
     )
 
@@ -247,6 +258,7 @@ async def test_list_rooms_learning_paused_none_when_outdoor_available(ws_hass, s
         "temperature_sensor": "sensor.kitchen_temp",
     }
     await _save_room(ws_hass, connection, save_msg)
+    await store.async_save_settings({"boost_applied_at": {"kitchen": 300}})
     connection.send_result.reset_mock()
 
     mock_coordinator = MagicMock()
@@ -261,6 +273,7 @@ async def test_list_rooms_learning_paused_none_when_outdoor_available(ws_hass, s
 
     rooms = connection.send_result.call_args[0][1]["rooms"]
     assert rooms["kitchen"]["live"]["learning_paused_reason"] is None
+    assert rooms["kitchen"]["live"]["boost_applied_at"] == 300
 
 
 @pytest.mark.asyncio
@@ -294,9 +307,9 @@ async def test_list_rooms_learning_paused_respects_learning_disabled(ws_hass, st
 
 
 @pytest.mark.asyncio
-async def test_list_rooms_learning_paused_none_for_managed_mode(ws_hass, store, connection):
-    """Managed Mode rooms (no temperature_sensor) never train the EKF, so
-    learning_paused_reason must be None even when outdoor is unavailable."""
+async def test_list_rooms_learning_paused_for_managed_mode(ws_hass, store, connection):
+    """Managed Mode rooms (no temperature_sensor) train on the device reading, so they
+    pause without an outdoor temperature like every other room."""
     await store.async_load()
     save_msg = {
         "id": 2,
@@ -319,7 +332,7 @@ async def test_list_rooms_learning_paused_none_for_managed_mode(ws_hass, store, 
     await _list_rooms(ws_hass, connection, {"id": 3, "type": "roommind/rooms/list"})
 
     rooms = connection.send_result.call_args[0][1]["rooms"]
-    assert rooms["kitchen"]["live"]["learning_paused_reason"] is None
+    assert rooms["kitchen"]["live"]["learning_paused_reason"] == "outdoor_unavailable"
 
 
 @pytest.mark.asyncio
@@ -1215,6 +1228,35 @@ async def test_save_settings(ws_hass, store, connection):
 
 
 @pytest.mark.asyncio
+async def test_save_settings_presence_ends_override(ws_hass, store, connection):
+    """ "End" is its own key, the pause flag stays as stored for older versions."""
+    await store.async_load()
+    msg = {
+        "id": 12,
+        "type": "roommind/settings/save",
+        "presence_clears_override": False,
+        "presence_ends_override": True,
+    }
+    await _save_settings(ws_hass, connection, msg)
+    assert store.get_settings()["presence_ends_override"] is True
+    assert store.get_settings()["presence_clears_override"] is False
+
+
+@pytest.mark.asyncio
+async def test_save_settings_keeps_the_floor_order(ws_hass, store, connection):
+    """The floor order set in the dashboard's edit mode is stored and listed with the rooms (#541)."""
+    await store.async_load()
+
+    msg = {"id": 12, "type": "roommind/settings/save", "floor_order": ["ground", "attic"]}
+    await _save_settings(ws_hass, connection, msg)
+
+    assert store.get_settings()["floor_order"] == ["ground", "attic"]
+    connection.send_result.reset_mock()
+    await _list_rooms(ws_hass, connection, {"id": 13, "type": "roommind/rooms/list"})
+    assert connection.send_result.call_args[0][1]["floor_order"] == ["ground", "attic"]
+
+
+@pytest.mark.asyncio
 async def test_save_settings_climate_control_refreshes_at_once(ws_hass, store, connection):
     """The panel toggle stops or resumes control and updates the switch entity now (#291)."""
     await store.async_load()
@@ -1295,6 +1337,7 @@ def _make_coordinator_with_model(ws_hass):
 async def test_thermal_reset_room(ws_hass, store, connection):
     """Resetting one room clears its model but keeps others."""
     await store.async_load()
+    await store.async_save_room("room_a", {"thermostats": ["climate.a"]})
     await store.async_save_thermal_data({"room_a": {"n_samples": 10}, "room_b": {"n_samples": 5}})
 
     coordinator = _make_coordinator_with_model(ws_hass)
@@ -1335,16 +1378,50 @@ async def test_thermal_reset_all(ws_hass, store, connection):
 
 
 @pytest.mark.asyncio
-async def test_thermal_reset_nonexistent_room(ws_hass, store, connection):
-    """Resetting a room that has no model data still succeeds (idempotent)."""
+async def test_thermal_reset_all_clears_history_of_rooms_without_model(ws_hass, store, connection):
+    """An outdoor area learns no model but keeps a history: reset all deletes it too."""
     await store.async_load()
+    await store.async_save_room("terrace", {"is_outdoor": True})
+
+    coordinator = _make_coordinator_with_model(ws_hass)
+
+    msg = {"id": 22, "type": "roommind/thermal/reset_all"}
+    await _thermal_reset_all(ws_hass, connection, msg)
+
+    removed = sorted(c.args[0] for c in coordinator.history_store.remove_room.call_args_list)
+    assert removed == ["room_a", "room_b", "terrace"]
+
+
+@pytest.mark.asyncio
+async def test_thermal_reset_room_without_model(ws_hass, store, connection):
+    """Resetting a stored room that has no model data still succeeds (idempotent)."""
+    await store.async_load()
+    await store.async_save_room("fresh", {"thermostats": ["climate.fresh"]})
 
     _make_coordinator_with_model(ws_hass)
 
-    msg = {"id": 22, "type": "roommind/thermal/reset", "area_id": "nonexistent"}
+    msg = {"id": 22, "type": "roommind/thermal/reset", "area_id": "fresh"}
     await _thermal_reset(ws_hass, connection, msg)
 
     connection.send_result.assert_called_once_with(22, {"success": True})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("area_id", ["nonexistent", "../../tmp/x", "/config/x"])
+async def test_thermal_reset_unknown_room_touches_nothing(ws_hass, store, connection, area_id):
+    """An id that is no stored room is rejected before any model or file is touched."""
+    await store.async_load()
+    await store.async_save_thermal_data({"room_a": {"n_samples": 10}})
+
+    coordinator = _make_coordinator_with_model(ws_hass)
+
+    await _thermal_reset(ws_hass, connection, {"id": 23, "type": "roommind/thermal/reset", "area_id": area_id})
+
+    connection.send_error.assert_called_once()
+    assert connection.send_error.call_args.args[1] == "not_found"
+    coordinator.reset_thermal_room.assert_not_called()
+    coordinator.history_store.remove_room.assert_not_called()
+    assert "room_a" in store.get_thermal_data()
 
 
 # --- Mold risk settings tests ---
@@ -1388,7 +1465,7 @@ async def test_save_settings_mold_fields(ws_hass, store, connection):
 
 @pytest.mark.asyncio
 async def test_save_settings_mold_f_rsi_range(ws_hass, store, connection):
-    """mold_f_rsi is stored and limited to the realistic 0.6-0.95 (below, the surface drops under 5 °C and reads ok)."""
+    """mold_f_rsi is stored and limited to the realistic 0.6-0.95."""
     import voluptuous as vol
 
     await store.async_load()
@@ -1508,6 +1585,12 @@ def test_csv_to_points_normal():
     assert p["predicted_temp"] == 21.3
     assert p["window_open"] is False
     assert p["heating_power"] == 75.0
+    # Rows from before the start columns have none, a counted zero stays zero
+    assert p["heat_starts"] is None
+    assert _csv_to_points([{**rows[0], "heat_starts": "0", "cool_starts": "2"}])[0]["cool_starts"] == 2
+    assert p["room_temp_max"] is None
+    bucket = _csv_to_points([{**rows[0], "room_temp_max": "21.9", "room_temp_min": "21.1"}])[0]
+    assert (bucket["room_temp_max"], bucket["room_temp_min"]) == (21.9, 21.1)
 
 
 def test_csv_to_points_window_open_true():
@@ -1567,12 +1650,16 @@ def _make_mock_estimator(**overrides):
     """Build a mock ThermalEKF estimator with sensible defaults."""
     est = MagicMock()
     est._n_updates = overrides.get("n_updates", 200)
+    est._last_update_at = overrides.get("last_update_at", 1_762_000_000.0)
     est._n_idle = overrides.get("n_idle", 120)
     est._n_heating = overrides.get("n_heating", 60)
     est._n_cooling = overrides.get("n_cooling", 20)
     est._applicable_modes = overrides.get("applicable_modes", {"idle", "heating"})
     est._P = overrides.get("P", [[0.01 * (i == j) for j in range(6)] for i in range(6)])
     est.confidence = overrides.get("confidence", 0.85)
+    est.confidence_history = overrides.get(
+        "confidence_history", [["2026-11-10", 0.8, 150, False, None, 0], ["2026-11-11", 0.85, 200, True, 0.061, 412]]
+    )
     est.prediction_std.return_value = overrides.get("prediction_std", 0.3)
     rc = MagicMock()
     rc.Q_heat = overrides.get("Q_heat", 100.0)
@@ -1590,6 +1677,7 @@ def _make_analytics_coordinator(history_rows=None, estimator=None, rooms_live=No
     coordinator.outdoor_humidity = 60
     coordinator._weather_manager._outdoor_forecast = []
     coordinator._window_manager._paused = {}
+    coordinator.room_solar.return_value = None
 
     if history_rows is not None:
         hs = MagicMock()
@@ -1655,6 +1743,9 @@ async def test_analytics_with_range_key(ws_hass, store, connection):
     assert result["detail"][0]["ts"] == 1000.0
     assert "stats" in result
     assert "rhythm" in result
+    # The run starts feed the figures only, the chart points do not carry them
+    assert "heat_starts" not in result["detail"][0]
+    assert "room_temp_max" not in result["detail"][0]
     # read_detail was called with max_age=86400
     coordinator._history_store.read_detail.assert_any_call("room_a", 86400)
 
@@ -1738,7 +1829,12 @@ async def test_analytics_with_estimator(ws_hass, store, connection):
     result = connection.send_result.call_args[0][1]
     model = result["model"]
     assert model["confidence"] == 0.85
+    assert model["daily_history"] == [
+        {"date": "2026-11-10", "confidence": 0.8, "mpc_active": False, "error": None, "error_steps": 0},
+        {"date": "2026-11-11", "confidence": 0.85, "mpc_active": True, "error": 0.061, "error_steps": 412},
+    ]
     assert model["n_samples"] == 200
+    assert model["last_update_at"] == 1_762_000_000.0
     assert model["n_heating"] == 60
     assert model["n_cooling"] == 20
     assert "mpc_active" in model
@@ -1860,6 +1956,9 @@ async def test_analytics_mold_delta_from_live(ws_hass, store, connection):
     result = connection.send_result.call_args[0][1]
     # Target forecast should include the mold delta
     assert result["forecast"][0]["target_temp"] == 23.0
+    # Both sides go along so the chart can draw the target band ahead of now
+    assert result["forecast"][0]["heat_target"] == 23.0
+    assert result["forecast"][0]["cool_target"] is not None
 
 
 @pytest.mark.asyncio
@@ -1918,6 +2017,40 @@ def test_register_websocket_commands(hass):
     with patch("custom_components.roommind.websocket_api.websocket_api.async_register_command") as mock_reg:
         async_register_websocket_commands(hass)
         assert mock_reg.call_count == 15
+
+
+@pytest.mark.asyncio
+async def test_save_room_override_duration_roundtrip(ws_hass, store, connection):
+    """The room's override duration is saved with the room."""
+    await store.async_load()
+    msg = {
+        "id": 2,
+        "type": "roommind/rooms/save",
+        "area_id": "kitchen",
+        "thermostats": ["climate.kitchen"],
+        "override_duration_mode": "minutes",
+        "override_duration_minutes": 45,
+    }
+    await _save_room(ws_hass, connection, msg)
+    room = connection.send_result.call_args[0][1]["room"]
+    assert room["override_duration_mode"] == "minutes"
+    assert room["override_duration_minutes"] == 45
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"override_duration_mode": "forever"},
+        {"override_duration_minutes": 4},
+        {"override_duration_minutes": 1441},
+    ],
+)
+def test_save_room_override_duration_invalid_rejected(field):
+    import voluptuous as vol
+
+    schema = websocket_save_room._ws_schema
+    with pytest.raises(vol.Invalid):
+        schema({"id": 1, "type": "roommind/rooms/save", "area_id": "kitchen", **field})
 
 
 # ---------------------------------------------------------------------------
@@ -2115,7 +2248,7 @@ async def test_boost_learning_no_coordinator_errors(ws_hass, store, connection):
     """boost_learning without coordinator sends an error."""
     from custom_components.roommind.websocket_api import websocket_boost_learning
 
-    _boost_learning = websocket_boost_learning.__wrapped__
+    _boost_learning = websocket_boost_learning.__wrapped__.__wrapped__
 
     await store.async_load()
     # No coordinator in hass.data
@@ -2131,7 +2264,7 @@ async def test_boost_learning_success(ws_hass, store, connection):
     """boost_learning with coordinator boosts EKF and persists cooldown."""
     from custom_components.roommind.websocket_api import websocket_boost_learning
 
-    _boost_learning = websocket_boost_learning.__wrapped__
+    _boost_learning = websocket_boost_learning.__wrapped__.__wrapped__
 
     await store.async_load()
 
@@ -2144,6 +2277,50 @@ async def test_boost_learning_success(ws_hass, store, connection):
 
     mock_coordinator.boost_learning.assert_called_once_with("living_room")
     connection.send_result.assert_called_once_with(1, {"success": True, "n_observations": 42})
+    assert store.get_settings()["boost_applied_at"] == {"living_room": 42}
+
+
+@pytest.mark.asyncio
+async def test_boost_learning_without_model_errors_and_stores_nothing(ws_hass, store, connection):
+    """A room without a model has nothing to boost: error, no anchor."""
+    from custom_components.roommind.websocket_api import websocket_boost_learning
+
+    await store.async_load()
+    mock_coordinator = MagicMock()
+    mock_coordinator.boost_learning = MagicMock(return_value=None)
+    ws_hass.data[DOMAIN]["coordinator"] = mock_coordinator
+
+    msg = {"id": 1, "type": "roommind/model/boost_learning", "area_id": "living_room"}
+    await websocket_boost_learning.__wrapped__.__wrapped__(ws_hass, connection, msg)
+
+    assert connection.send_error.call_args[0][1] == "no_model"
+    assert "boost_applied_at" not in store.get_settings()
+
+
+@pytest.mark.asyncio
+async def test_resets_and_delete_drop_the_boost_anchor(ws_hass, store, connection):
+    """The anchor counts on the model; a reset or delete takes it along."""
+    from custom_components.roommind.websocket_api import (
+        websocket_delete_room,
+        websocket_thermal_reset,
+        websocket_thermal_reset_all,
+    )
+
+    await store.async_load()
+    for area in ("a", "b", "c"):
+        await store.async_save_room(area, {"thermostats": [f"climate.{area}"]})
+    await store.async_save_settings({"boost_applied_at": {"a": 10, "b": 20, "c": 30}})
+    ws_hass.data[DOMAIN]["coordinator"] = None
+
+    await websocket_thermal_reset.__wrapped__.__wrapped__(ws_hass, connection, {"id": 1, "area_id": "b"})
+    assert store.get_settings()["boost_applied_at"] == {"a": 10, "c": 30}
+    await websocket_delete_room.__wrapped__.__wrapped__(ws_hass, connection, {"id": 2, "area_id": "a"})
+    assert store.get_settings()["boost_applied_at"] == {"c": 30}
+    await websocket_thermal_reset_all.__wrapped__.__wrapped__(ws_hass, connection, {"id": 3})
+    assert store.get_settings()["boost_applied_at"] == {}
+    # Nothing left: no further write
+    await websocket_thermal_reset.__wrapped__.__wrapped__(ws_hass, connection, {"id": 4, "area_id": "c"})
+    assert store.get_settings()["boost_applied_at"] == {}
 
 
 # ── Cover schedule WS validation ───────────────────────────────────────
@@ -2251,6 +2428,37 @@ async def test_save_room_with_climate_control_enabled(ws_hass, store, connection
 
     stored = store.get_room("bedroom")
     assert stored["climate_control_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_save_room_mold_overrides_roundtrip(ws_hass, store, connection):
+    """Round-trip: per-room mold switch and prevention intensity persist through WS save."""
+    await store.async_load()
+
+    msg = {
+        "id": 10,
+        "type": "roommind/rooms/save",
+        "area_id": "bedroom",
+        "mold_enabled": False,
+        "mold_prevention_intensity": "strong",
+    }
+    await _save_room(ws_hass, connection, msg)
+
+    room = connection.send_result.call_args[0][1]["room"]
+    assert room["mold_enabled"] is False
+    assert room["mold_prevention_intensity"] == "strong"
+
+
+def test_save_room_mold_prevention_intensity_rejects_unknown():
+    """mold_prevention_intensity only takes the three levels or "" for the global one."""
+    import voluptuous as vol
+
+    from custom_components.roommind.websocket_api import websocket_save_room
+
+    schema = websocket_save_room._ws_schema
+    schema({"id": 1, "type": "roommind/rooms/save", "area_id": "x", "mold_prevention_intensity": ""})
+    with pytest.raises(vol.Invalid):
+        schema({"id": 1, "type": "roommind/rooms/save", "area_id": "x", "mold_prevention_intensity": "max"})
 
 
 def test_save_room_cover_deploy_threshold_rejects_negative():
@@ -2658,7 +2866,7 @@ async def test_save_settings_compressor_master_entity_valid(ws_hass, store, conn
 
 @pytest.mark.asyncio
 async def test_save_settings_compressor_master_non_climate(ws_hass, store, connection):
-    """Master entity must be a climate entity."""
+    """Master entity must be a climate, switch or input_boolean entity."""
     await store.async_load()
 
     msg = {
@@ -2669,7 +2877,7 @@ async def test_save_settings_compressor_master_non_climate(ws_hass, store, conne
                 "id": "g1",
                 "name": "Test",
                 "members": ["climate.ac1"],
-                "master_entity": "switch.boiler",
+                "master_entity": "light.boiler",
             },
         ],
     }
@@ -2677,6 +2885,64 @@ async def test_save_settings_compressor_master_non_climate(ws_hass, store, conne
 
     connection.send_error.assert_called_once()
     assert connection.send_error.call_args[0][1] == "invalid_master_entity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("master", ["switch.boiler", "input_boolean.boiler", "climate.boiler"])
+async def test_save_settings_compressor_master_switch_and_setpoints(ws_hass, store, connection, master):
+    """A switch or input_boolean can be the master; rooms needed, delays and setpoints are saved."""
+    await store.async_load()
+    group = {
+        "id": "g1",
+        "name": "Boiler",
+        "members": ["climate.trv1"],
+        "master_entity": master,
+        "min_rooms": 2,
+        "start_delay_seconds": 120,
+        "run_on_seconds": 600,
+        "on_temperature": 60,
+        "off_temperature": 10,
+        "off_mode": "temperature",
+    }
+    validated = websocket_save_settings._ws_schema(
+        {"id": 31, "type": "roommind/settings/save", "compressor_groups": [group]}
+    )
+    await _save_settings(ws_hass, connection, validated)
+
+    connection.send_error.assert_not_called()
+    saved = connection.send_result.call_args[0][1]["settings"]["compressor_groups"][0]
+    assert saved["master_entity"] == master
+    assert (saved["min_rooms"], saved["start_delay_seconds"], saved["run_on_seconds"]) == (2, 120, 600)
+    assert (saved["on_temperature"], saved["off_temperature"], saved["off_mode"]) == (60.0, 10.0, "temperature")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"min_rooms": 0},
+        {"start_delay_seconds": 3601},
+        {"run_on_seconds": -1},
+        {"on_temperature": 95},
+        {"off_temperature": 2},
+        {"off_mode": "pause"},
+    ],
+)
+def test_save_settings_compressor_master_options_invalid(change):
+    import voluptuous as vol
+
+    group = {"id": "g1", "name": "Boiler", "members": ["climate.trv1"], "master_entity": "switch.boiler", **change}
+    with pytest.raises(vol.Invalid):
+        websocket_save_settings._ws_schema({"id": 1, "type": "roommind/settings/save", "compressor_groups": [group]})
+
+
+def test_save_settings_compressor_master_option_defaults():
+    group = {"id": "g1", "name": "Boiler", "members": ["climate.trv1"]}
+    validated = websocket_save_settings._ws_schema(
+        {"id": 1, "type": "roommind/settings/save", "compressor_groups": [group]}
+    )["compressor_groups"][0]
+    assert validated["min_rooms"] == 1
+    assert (validated["start_delay_seconds"], validated["run_on_seconds"]) == (0, 0)
+    assert (validated["on_temperature"], validated["off_temperature"], validated["off_mode"]) == (None, None, "off")
 
 
 @pytest.mark.asyncio
@@ -3011,7 +3277,7 @@ async def test_coil_dry_device_schema_defaults():
 
 @pytest.mark.asyncio
 async def test_setpoint_offset_schema_default_and_range():
-    """setpoint_offset defaults to 0.0 and is limited to -5..+5 (#369)."""
+    """setpoint_offset defaults to 0.0 and is limited to -10..+10 (#369)."""
     import voluptuous as vol
 
     schema = websocket_save_room._ws_schema
@@ -3022,10 +3288,13 @@ async def test_setpoint_offset_schema_default_and_range():
     assert _validate({"entity_id": "climate.ac", "type": "ac"})["setpoint_offset"] == 0.0
     assert _validate({"entity_id": "climate.ac", "type": "ac", "setpoint_offset": "1.5"})["setpoint_offset"] == 1.5
     assert _validate({"entity_id": "climate.ac", "type": "ac", "setpoint_offset": -5})["setpoint_offset"] == -5.0
+    assert _validate({"entity_id": "climate.ac", "type": "ac", "setpoint_offset": -10})["setpoint_offset"] == -10.0
+    assert _validate({"entity_id": "climate.trv", "type": "trv", "setpoint_offset": 8})["setpoint_offset"] == 8.0
+    assert _validate({"entity_id": "climate.trv", "type": "trv", "setpoint_offset": 10})["setpoint_offset"] == 10.0
     with pytest.raises(vol.Invalid):
-        _validate({"entity_id": "climate.ac", "type": "ac", "setpoint_offset": 5.5})
+        _validate({"entity_id": "climate.ac", "type": "ac", "setpoint_offset": 10.5})
     with pytest.raises(vol.Invalid):
-        _validate({"entity_id": "climate.ac", "type": "ac", "setpoint_offset": -6})
+        _validate({"entity_id": "climate.ac", "type": "ac", "setpoint_offset": -10.5})
 
 
 @pytest.mark.asyncio
@@ -3158,6 +3427,19 @@ async def test_list_rooms_defaults_coil_dry_settings(ws_hass, store, connection)
 
 
 @pytest.mark.asyncio
+async def test_list_rooms_surfaces_global_mold_settings(ws_hass, store, connection):
+    """rooms/list carries the global mold switches the room detail needs for its per-room options."""
+    await store.async_load()
+
+    await _list_rooms(ws_hass, connection, {"id": 1, "type": "roommind/rooms/list"})
+
+    result = connection.send_result.call_args[0][1]
+    assert result["mold_detection_enabled"] is False
+    assert result["mold_prevention_enabled"] is False
+    assert result["mold_prevention_intensity"] == "medium"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("override_type", "climate_mode", "expected"),
     [
@@ -3220,6 +3502,72 @@ async def test_analytics_model_reports_solar_gain_now_and_today(ws_hass, store, 
     model = connection.send_result.call_args[0][1]["model"]
     assert model["solar_gain_now"] == pytest.approx(0.4)
     assert model["solar_gain_today_max"] == pytest.approx(0.6)
+
+
+@pytest.mark.asyncio
+async def test_analytics_solar_gain_now_uses_the_sun_sensor(ws_hass, store, connection):
+    """With a sun sensor the room's own input counts, already behind its covers (#303)."""
+    await store.async_load()
+    await store.async_save_room("room_a", {"thermostats": ["climate.trv1"]})
+
+    est = _make_mock_estimator(model_dict={"Q_heat": 3.0, "Q_solar": 2.0, "Q_occupancy": 0.3})
+    est.get_model.return_value.Q_solar = 2.0
+    coordinator = _make_analytics_coordinator(
+        history_rows=[], estimator=est, rooms_live={"room_a": {"shading_factor": 0.5, "solar_input": 0.15}}
+    )
+    coordinator._current_q_solar = 0.4
+    ws_hass.data[DOMAIN]["coordinator"] = coordinator
+
+    msg = {"id": 63, "type": "roommind/analytics/get", "area_id": "room_a"}
+    await _get_analytics(ws_hass, connection, msg)
+
+    model = connection.send_result.call_args[0][1]["model"]
+    assert model["solar_gain_now"] == pytest.approx(0.3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("system", "learned", "ac_heats", "expected"),
+    [
+        ("radiator", True, False, {"afterglow_k": 0.95, "afterglow_minutes": 23, "afterglow_learned": True}),
+        ("", False, False, None),
+        # a heat-capable AC: the room never learns its afterglow, no "not measured yet" for good
+        ("radiator", False, True, None),
+    ],
+)
+async def test_analytics_model_reports_the_afterglow(ws_hass, store, connection, system, learned, ac_heats, expected):
+    """Radiator rooms: how far a regular run's stored heat lifts the room after the stop
+    (learned scale and decay time), so the page shows why a room overshoots."""
+    await store.async_load()
+    await store.async_save_room(
+        "room_a",
+        {"devices": [{"entity_id": "climate.trv1", "type": "trv", "heating_system_type": system}]},
+    )
+
+    est = _make_mock_estimator(model_dict={"Q_heat": 1.95, "Q_solar": 0.0, "Q_occupancy": 0.0})
+    est.get_model.return_value.Q_heat = 1.95
+    est.get_model.return_value.Q_solar = 0.0
+    est.residual_scale = 8.75
+    est.residual_tau = 22.9
+    est.residual_scale_n = 3 if learned else 0
+    coordinator = _make_analytics_coordinator(
+        history_rows=[], estimator=est, rooms_live={"room_a": {"shading_factor": 1.0}}
+    )
+    coordinator._current_q_solar = 0.0
+    ws_hass.data[DOMAIN]["coordinator"] = coordinator
+
+    msg = {"id": 63, "type": "roommind/analytics/get", "area_id": "room_a"}
+    with (
+        patch("custom_components.roommind.services.analytics_service.clear_sky_peak_today", return_value=0.0),
+        patch("custom_components.roommind.services.analytics_service.check_acs_can_heat", return_value=ac_heats),
+    ):
+        await _get_analytics(ws_hass, connection, msg)
+
+    model = connection.send_result.call_args[0][1]["model"]
+    if expected is None:
+        assert "afterglow_k" not in model
+    else:
+        assert {k: model[k] for k in expected} == pytest.approx(expected, abs=0.01)
 
 
 def test_clear_sky_peak_today_follows_the_season():
@@ -3335,3 +3683,752 @@ def test_setback_auto_off_schema_has_no_default():
     assert on["setback_auto_off"] is True
     with pytest.raises(vol.Invalid):
         _validate({"entity_id": "climate.ac", "type": "ac", "setback_auto_off": "yes"})
+
+
+@pytest.mark.asyncio
+async def test_analytics_reports_the_price_unit(ws_hass, store, connection):
+    """The price panel labels its axis with the source's unit (ct/kWh, EUR/kWh, ...)."""
+    await store.async_load()
+    await store.async_save_room("room_a", {"thermostats": ["climate.trv1"]})
+    await store.async_save_settings({"price_entity": "sensor.strompreis"})
+    price_state = MagicMock()
+    price_state.attributes = {"unit_of_measurement": "ct/kWh"}
+    ws_hass.states.get = MagicMock(side_effect=lambda eid: price_state if eid == "sensor.strompreis" else None)
+    coordinator = _make_analytics_coordinator(history_rows=[])
+    ws_hass.data[DOMAIN]["coordinator"] = coordinator
+
+    msg = {"id": 64, "type": "roommind/analytics/get", "area_id": "room_a"}
+    await _get_analytics(ws_hass, connection, msg)
+
+    assert connection.send_result.call_args[0][1]["price_unit"] == "ct/kWh"
+
+
+@pytest.mark.asyncio
+async def test_list_rooms_includes_recent_temps(ws_hass, store, connection):
+    """The dashboard cards draw the short series from rooms/list."""
+    from custom_components.roommind.managers.recent_temps import RecentTemps
+
+    await store.async_load()
+    await _save_room(
+        ws_hass,
+        connection,
+        {"id": 2, "type": "roommind/rooms/save", "area_id": "kitchen", "thermostats": ["climate.kitchen_trv"]},
+    )
+    connection.send_result.reset_mock()
+    mock_coordinator = MagicMock()
+    mock_coordinator.rooms = {}
+    mock_coordinator.async_request_refresh = AsyncMock()
+    mock_coordinator.recent_temps = RecentTemps()
+    mock_coordinator.recent_temps.add("kitchen", 1000.0, 20.5, 21.0)
+    ws_hass.data[DOMAIN]["coordinator"] = mock_coordinator
+
+    await _list_rooms(ws_hass, connection, {"id": 3, "type": "roommind/rooms/list"})
+
+    room = connection.send_result.call_args[0][1]["rooms"]["kitchen"]
+    assert room["live"]["recent_temps"] == [[1000, 20.5, 21.0]]
+
+
+async def _save_sched_room(ws_hass, store, connection):
+    await store.async_load()
+    await _save_room(
+        ws_hass,
+        connection,
+        {"id": 2, "type": "roommind/rooms/save", "area_id": "sched", "comfort_temp": 22.0, "eco_temp": 17.0},
+    )
+    connection.send_result.reset_mock()
+
+
+@pytest.mark.asyncio
+async def test_override_until_schedule_change_uses_next_block(ws_hass, store, connection):
+    """A tap on the dashboard card holds until the schedule's next block boundary."""
+    await _save_sched_room(ws_hass, store, connection)
+    nxt = time.time() + 5000
+    with patch("custom_components.roommind.websocket_api.next_schedule_change", return_value=nxt):
+        await _override_set(
+            ws_hass,
+            connection,
+            {
+                "id": 3,
+                "type": "roommind/override/set",
+                "area_id": "sched",
+                "override_type": "eco",
+                "duration": 4,
+                "until_schedule_change": True,
+            },
+        )
+    assert store.get_room("sched")["override_until"] == nxt
+
+
+@pytest.mark.asyncio
+async def test_override_until_schedule_change_falls_back_to_duration(ws_hass, store, connection):
+    """Without a schedule the given duration applies, never an indefinite override."""
+    await _save_sched_room(ws_hass, store, connection)
+    before = time.time()
+    with patch("custom_components.roommind.websocket_api.next_schedule_change", return_value=None):
+        await _override_set(
+            ws_hass,
+            connection,
+            {
+                "id": 3,
+                "type": "roommind/override/set",
+                "area_id": "sched",
+                "override_type": "boost",
+                "duration": 4,
+                "until_schedule_change": True,
+            },
+        )
+    until = store.get_room("sched")["override_until"]
+    assert before + 4 * 3600 - 1 <= until <= time.time() + 4 * 3600 + 1
+
+
+@pytest.mark.asyncio
+async def test_override_until_schedule_change_ignores_past_boundary(ws_hass, store, connection):
+    await _save_sched_room(ws_hass, store, connection)
+    with patch("custom_components.roommind.websocket_api.next_schedule_change", return_value=time.time() - 10):
+        await _override_set(
+            ws_hass,
+            connection,
+            {
+                "id": 3,
+                "type": "roommind/override/set",
+                "area_id": "sched",
+                "override_type": "boost",
+                "duration": 1,
+                "until_schedule_change": True,
+            },
+        )
+    assert store.get_room("sched")["override_until"] > time.time() + 3000
+
+
+@pytest.mark.asyncio
+async def test_list_rooms_passes_price_shift_to_the_hero(ws_hass, store, connection):
+    """The hero's price line reads the shift and level from rooms/list."""
+    await store.async_load()
+    await _save_room(
+        ws_hass,
+        connection,
+        {"id": 2, "type": "roommind/rooms/save", "area_id": "kitchen", "thermostats": ["climate.kitchen_trv"]},
+    )
+    connection.send_result.reset_mock()
+    mock_coordinator = MagicMock()
+    mock_coordinator.rooms = {
+        "kitchen": {
+            "price_level": "cheap",
+            "price_shift_heat": 1.0,
+            "price_shift_cool": 0.0,
+            "preheat": {"mode": "heating", "target": 21.0, "at": 5},
+            "setback": {"devices": ["climate.kitchen_ac"], "until": 1234.0},
+        }
+    }
+    mock_coordinator.async_request_refresh = AsyncMock()
+    mock_coordinator.recent_temps.get.return_value = []
+    ws_hass.data[DOMAIN]["coordinator"] = mock_coordinator
+
+    await _list_rooms(ws_hass, connection, {"id": 3, "type": "roommind/rooms/list"})
+
+    live = connection.send_result.call_args[0][1]["rooms"]["kitchen"]["live"]
+    assert live["price_level"] == "cheap"
+    assert live["price_shift_heat"] == 1.0
+    assert live["price_shift_cool"] == 0.0
+    assert live["preheat"] == {"mode": "heating", "target": 21.0, "at": 5}
+    assert live["setback"] == {"devices": ["climate.kitchen_ac"], "until": 1234.0}
+
+
+@pytest.mark.asyncio
+async def test_analytics_model_reports_which_gains_were_observed(ws_hass, store, connection):
+    """A gain still at its start variance was never seen in the data: the tile must not show it as learned."""
+    from custom_components.roommind.control.thermal_model import ThermalEKF
+
+    await store.async_load()
+    await store.async_save_room("room_a", {"thermostats": ["climate.trv1"]})
+    P = [[0.0] * 6 for _ in range(6)]
+    init = ThermalEKF._p_init_diag()
+    for i in range(6):
+        P[i][i] = init[i]
+    P[4][4] = 2.0  # sun seen
+    est = _make_mock_estimator(model_dict={"Q_heat": 3.0, "Q_solar": 0.5, "Q_occupancy": 0.3}, P=P)
+    coordinator = _make_analytics_coordinator(history_rows=[], estimator=est)
+    ws_hass.data[DOMAIN]["coordinator"] = coordinator
+
+    await _get_analytics(ws_hass, connection, {"id": 63, "type": "roommind/analytics/get", "area_id": "room_a"})
+
+    model = connection.send_result.call_args[0][1]["model"]
+    assert model["solar_learned"] is True
+    assert model["occupancy_learned"] is False
+
+
+def test_air_quality_schema():
+    """CO2 threshold 800..5000 ppm, VOC threshold free in the sensor unit, ventilation fan/switch/input_boolean (#267)."""
+    import voluptuous as vol
+
+    schema = websocket_save_room._ws_schema
+    base = {"type": "roommind/rooms/save", "id": 1, "area_id": "office"}
+    result = schema(
+        {
+            **base,
+            "co2_sensor": "sensor.office_co2",
+            "co2_threshold": "1200",
+            "voc_sensor": "sensor.office_voc",
+            "voc_threshold": 250,
+            "ventilation_entity": "fan.office",
+        }
+    )
+    assert result["co2_threshold"] == 1200
+    assert result["voc_threshold"] == 250.0
+    assert schema({**base, "voc_threshold": None})["voc_threshold"] is None
+    for eid in ("", "switch.kwl_boost", "input_boolean.luefter"):
+        assert schema({**base, "ventilation_entity": eid})["ventilation_entity"] == eid
+    for bad in (
+        {"co2_threshold": 799},
+        {"co2_threshold": 5001},
+        {"voc_threshold": 0},
+        {"ventilation_entity": "climate.ac"},
+    ):
+        with pytest.raises(vol.Invalid):
+            schema({**base, **bad})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("co2_sensor", "sensor.roommind_living_room_target_temp"),
+        ("ventilation_entity", "switch.roommind_living_room_climate_control"),
+    ],
+)
+async def test_save_room_rejects_own_air_quality_entities(ws_hass, store, connection, field, value):
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "office", field: value})
+    assert connection.send_error.call_args[0][1] == "invalid_entity"
+
+
+@pytest.mark.asyncio
+async def test_save_room_air_quality_defaults_and_roundtrip(ws_hass, store, connection):
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "office"})
+    stored = store.get_room("office")
+    assert (stored["co2_sensor"], stored["co2_threshold"], stored["voc_threshold"], stored["ventilation_entity"]) == (
+        "",
+        1000,
+        None,
+        "",
+    )
+    msg = {
+        "id": 3,
+        "type": "roommind/rooms/save",
+        "area_id": "office",
+        "co2_sensor": "sensor.co2",
+        "co2_threshold": 900,
+    }
+    await _save_room(ws_hass, connection, msg)
+    stored = store.get_room("office")
+    assert stored["co2_sensor"] == "sensor.co2" and stored["co2_threshold"] == 900
+
+
+@pytest.mark.asyncio
+async def test_list_rooms_forwards_air_quality(ws_hass, store, connection):
+    """Hint, sensor rows and the dashboard card read the air quality from rooms/list (#267)."""
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "office"})
+    mock_coordinator = MagicMock()
+    mock_coordinator.rooms = {
+        "office": {
+            "co2": 1210.0,
+            "voc": None,
+            "air_quality_bad": True,
+            "air_quality_reason": "co2",
+            "ventilation_active": True,
+        }
+    }
+    mock_coordinator.async_request_refresh = AsyncMock()
+    ws_hass.data[DOMAIN]["coordinator"] = mock_coordinator
+
+    await _list_rooms(ws_hass, connection, {"id": 3, "type": "roommind/rooms/list"})
+
+    live = connection.send_result.call_args[0][1]["rooms"]["office"]["live"]
+    assert {k: live[k] for k in ("co2", "voc", "air_quality_bad", "air_quality_reason", "ventilation_active")} == {
+        "co2": 1210.0,
+        "voc": None,
+        "air_quality_bad": True,
+        "air_quality_reason": "co2",
+        "ventilation_active": True,
+    }
+
+
+def test_humidity_schema():
+    """Limits in % RH, dehumidifier/humidifier as humidifier/switch/input_boolean (#518, #526)."""
+    import voluptuous as vol
+
+    schema = websocket_save_room._ws_schema
+    base = {"type": "roommind/rooms/save", "id": 1, "area_id": "bath"}
+    result = schema(
+        {
+            **base,
+            "humidity_max": "65",
+            "humidity_min": 35,
+            "dehumidifier_entity": "humidifier.cellar",
+            "humidifier_entity": "switch.plug",
+        }
+    )
+    assert result["humidity_max"] == 65.0 and result["humidity_min"] == 35.0
+    assert schema({**base, "humidity_max": None, "humidity_min": None})["humidity_max"] is None
+    for eid in ("", "input_boolean.dehum"):
+        assert schema({**base, "dehumidifier_entity": eid})["dehumidifier_entity"] == eid
+    for bad in (
+        {"humidity_max": 39},
+        {"humidity_max": 91},
+        {"humidity_min": 19},
+        {"humidity_min": 61},
+        {"dehumidifier_entity": "fan.bath"},
+        {"humidifier_entity": "climate.ac"},
+    ):
+        with pytest.raises(vol.Invalid):
+            schema({**base, **bad})
+
+
+@pytest.mark.asyncio
+async def test_save_room_humidity_defaults_and_roundtrip(ws_hass, store, connection):
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "bath"})
+    stored = store.get_room("bath")
+    assert [stored[k] for k in ("humidity_max", "humidity_min", "dehumidifier_entity", "humidifier_entity")] == [
+        None,
+        None,
+        "",
+        "",
+    ]
+    await _save_room(
+        ws_hass,
+        connection,
+        {
+            "id": 3,
+            "type": "roommind/rooms/save",
+            "area_id": "bath",
+            "humidity_max": 70,
+            "dehumidifier_entity": "switch.d",
+        },
+    )
+    connection.send_error.assert_not_called()
+    stored = store.get_room("bath")
+    assert stored["humidity_max"] == 70 and stored["dehumidifier_entity"] == "switch.d"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ({"humidity_max": 50}, {"humidity_min": 41}),  # the second field alone, against the stored one
+        ({"humidity_min": 45}, {"humidity_max": 54}),
+        ({}, {"humidity_max": 50, "humidity_min": 45}),
+    ],
+)
+async def test_save_room_limits_keep_their_gap(ws_hass, store, connection, first, second):
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "bath", **first})
+    connection.send_error.assert_not_called()
+    await _save_room(ws_hass, connection, {"id": 3, "type": "roommind/rooms/save", "area_id": "bath", **second})
+    assert connection.send_error.call_args[0][1] == "invalid_format"
+
+
+@pytest.mark.asyncio
+async def test_save_room_limits_with_the_gap_and_cleared_ones_pass(ws_hass, store, connection):
+    await store.async_load()
+    for i, fields in enumerate(
+        ({"humidity_max": 50}, {"humidity_min": 40}, {"humidity_max": None}, {"humidity_min": 55})
+    ):
+        await _save_room(ws_hass, connection, {"id": i, "type": "roommind/rooms/save", "area_id": "bath", **fields})
+    connection.send_error.assert_not_called()
+    assert store.get_room("bath")["humidity_min"] == 55
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"ventilation_entity": "switch.plug", "dehumidifier_entity": "switch.plug"},
+        {"dehumidifier_entity": "switch.plug", "humidifier_entity": "switch.plug"},
+        {"ventilation_entity": "fan.ceiling", "room_fan_entity": "fan.ceiling"},
+    ],
+)
+async def test_save_room_one_role_per_entity(ws_hass, store, connection, fields):
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "bath", **fields})
+    assert connection.send_error.call_args[0][1] == "invalid_entity"
+
+
+@pytest.mark.asyncio
+async def test_save_room_one_role_per_entity_against_the_stored_room(ws_hass, store, connection):
+    await store.async_load()
+    msg = {"type": "roommind/rooms/save", "area_id": "bath"}
+    await _save_room(ws_hass, connection, {**msg, "id": 2, "ventilation_entity": "switch.plug"})
+    await _save_room(ws_hass, connection, {**msg, "id": 3, "humidifier_entity": "switch.plug"})
+    assert connection.send_error.call_args[0][1] == "invalid_entity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,second,ok",
+    [
+        ({"ventilation_entity": "switch.plug"}, {"dehumidifier_entity": "switch.plug"}, False),
+        ({"dehumidifier_entity": "switch.plug"}, {"humidifier_entity": "switch.plug"}, False),
+        ({"humidifier_entity": "switch.plug"}, {"ventilation_entity": "switch.plug"}, False),
+        ({"dehumidifier_entity": "switch.plug"}, {"dehumidifier_entity": "switch.plug"}, True),
+        ({"ventilation_entity": "fan.hall"}, {"ventilation_entity": "fan.hall"}, True),
+        ({"room_fan_entity": "fan.hall"}, {"ventilation_entity": "fan.hall"}, False),
+        ({"dehumidifier_entity": "switch.plug"}, {"room_fan_entity": "switch.plug"}, False),
+        ({"room_fan_entity": "fan.hall"}, {"room_fan_entity": "fan.hall"}, True),
+    ],
+)
+async def test_save_room_one_role_per_entity_across_rooms(ws_hass, store, connection, first, second, ok):
+    """Ventilation and humidity devices run on two controllers: one switch keeps one role everywhere."""
+    await store.async_load()
+    msg = {"type": "roommind/rooms/save"}
+    await _save_room(ws_hass, connection, {**msg, "id": 2, "area_id": "bath", **first})
+    connection.send_error.assert_not_called()
+    await _save_room(ws_hass, connection, {**msg, "id": 3, "area_id": "hall", **second})
+    if ok:
+        connection.send_error.assert_not_called()
+    else:
+        assert connection.send_error.call_args[0][1] == "invalid_entity"
+
+
+@pytest.mark.asyncio
+async def test_save_room_device_class_only_checked_for_the_field_sent(ws_hass, store, connection):
+    """A humidifier that reports its class only later must not block other saves of the room."""
+    from types import SimpleNamespace
+
+    await store.async_load()
+    msg = {"type": "roommind/rooms/save", "area_id": "bath"}
+    ws_hass.states.get = lambda eid: SimpleNamespace(state="off", attributes={})
+    await _save_room(ws_hass, connection, {**msg, "id": 2, "dehumidifier_entity": "humidifier.unit"})
+    ws_hass.states.get = lambda eid: SimpleNamespace(state="off", attributes={"device_class": "humidifier"})
+    await _save_room(ws_hass, connection, {**msg, "id": 3, "comfort_heat": 22.0})
+    connection.send_error.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,device_class,ok",
+    [
+        ("dehumidifier_entity", "dehumidifier", True),
+        ("dehumidifier_entity", "humidifier", False),
+        ("humidifier_entity", "dehumidifier", False),
+        ("humidifier_entity", "humidifier", True),
+        ("humidifier_entity", None, True),
+    ],
+)
+async def test_save_room_humidifier_direction_from_its_device_class(
+    ws_hass, store, connection, field, device_class, ok
+):
+    from types import SimpleNamespace
+
+    await store.async_load()
+    ws_hass.states.get = lambda eid: SimpleNamespace(state="off", attributes={"device_class": device_class})
+    await _save_room(
+        ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "bath", field: "humidifier.unit"}
+    )
+    if ok:
+        connection.send_error.assert_not_called()
+    else:
+        assert connection.send_error.call_args[0][1] == "invalid_entity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["dehumidifier_entity", "humidifier_entity"])
+async def test_save_room_rejects_own_humidity_entities(ws_hass, store, connection, field):
+    await store.async_load()
+    msg = {"id": 2, "type": "roommind/rooms/save", "area_id": "bath", field: "switch.roommind_bath_climate_control"}
+    await _save_room(ws_hass, connection, msg)
+    assert connection.send_error.call_args[0][1] == "invalid_entity"
+
+
+@pytest.mark.asyncio
+async def test_sun_sensor_roundtrip_and_live_status(ws_hass, store, connection):
+    """The sun sensor is a plain room field; rooms/list carries what RoomMind makes of it (#303)."""
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "office"})
+    assert store.get_room("office")["solar_sensor"] == ""
+    msg = {"id": 3, "type": "roommind/rooms/save", "area_id": "office", "solar_sensor": "sensor.office_lux"}
+    await _save_room(ws_hass, connection, msg)
+    assert store.get_room("office")["solar_sensor"] == "sensor.office_lux"
+
+    status = {"kind": "illuminance", "state": "learning", "position": None}
+    mock_coordinator = MagicMock()
+    mock_coordinator.rooms = {"office": {"solar_sensor": status}}
+    mock_coordinator.async_request_refresh = AsyncMock()
+    ws_hass.data[DOMAIN]["coordinator"] = mock_coordinator
+    await _list_rooms(ws_hass, connection, {"id": 4, "type": "roommind/rooms/list"})
+    assert connection.send_result.call_args[0][1]["rooms"]["office"]["live"]["solar_sensor"] == status
+
+
+@pytest.mark.asyncio
+async def test_save_room_rejects_own_entity_as_sun_sensor(ws_hass, store, connection):
+    await store.async_load()
+    msg = {
+        "id": 2,
+        "type": "roommind/rooms/save",
+        "area_id": "office",
+        "solar_sensor": "sensor.roommind_living_room_target_temp",
+    }
+    await _save_room(ws_hass, connection, msg)
+    assert connection.send_error.call_args[0][1] == "invalid_entity"
+
+
+@pytest.mark.asyncio
+async def test_list_rooms_forwards_humidity_control(ws_hass, store, connection):
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "bath"})
+    keys = (
+        "humidity_high",
+        "humidity_low",
+        "humidity_ventilate",
+        "humidity_vent_blocked",
+        "dehumidifier_active",
+        "humidifier_active",
+        "ac_dry_active",
+    )
+    mock_coordinator = MagicMock()
+    mock_coordinator.rooms = {"bath": dict.fromkeys(keys, True)}
+    mock_coordinator.async_request_refresh = AsyncMock()
+    ws_hass.data[DOMAIN]["coordinator"] = mock_coordinator
+
+    await _list_rooms(ws_hass, connection, {"id": 3, "type": "roommind/rooms/list"})
+
+    live = connection.send_result.call_args[0][1]["rooms"]["bath"]["live"]
+    assert {k: live[k] for k in keys} == dict.fromkeys(keys, True)
+
+
+# ── Admin-only commands and non-admin room saves ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "handler_name",
+    [
+        "websocket_delete_room",
+        "websocket_save_settings",
+        "websocket_thermal_reset",
+        "websocket_thermal_reset_all",
+        "websocket_boost_learning",
+        "websocket_get_diagnostics",
+    ],
+)
+def test_configuration_commands_need_an_admin(handler_name):
+    """A non-admin user is turned away before the handler runs."""
+    from homeassistant.exceptions import Unauthorized
+
+    from custom_components.roommind import websocket_api as ws
+
+    conn = MagicMock()
+    conn.user.is_admin = False
+    hass = MagicMock()
+    with pytest.raises(Unauthorized):
+        getattr(ws, handler_name)(hass, conn, {"id": 1, "type": "x", "area_id": "a"})
+    hass.async_create_background_task.assert_not_called()
+
+
+@pytest.fixture
+def user_connection(connection):
+    connection.user.is_admin = False
+    return connection
+
+
+@pytest.mark.asyncio
+async def test_non_admin_saves_what_the_card_changes(ws_hass, store, user_connection):
+    """Targets, climate mode and control of an existing room stay open for the dashboard card."""
+    await store.async_load()
+    await store.async_save_room("living", {"thermostats": ["climate.living"]})
+
+    msg = {
+        "id": 5,
+        "type": "roommind/rooms/save",
+        "area_id": "living",
+        "comfort_heat": 22.0,
+        "eco_cool": 28.0,
+        "climate_mode": "heat_only",
+        "climate_control_enabled": False,
+    }
+    await _save_room(ws_hass, user_connection, msg)
+
+    user_connection.send_error.assert_not_called()
+    room = store.get_room("living")
+    assert room["comfort_heat"] == 22.0
+    assert room["climate_mode"] == "heat_only"
+    assert room["climate_control_enabled"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"ventilation_entity": "switch.anything"},
+        {"devices": []},
+        {"comfort_heat": 22.0, "window_sensors": ["binary_sensor.w"]},
+    ],
+)
+async def test_non_admin_cannot_change_the_room_setup(ws_hass, store, user_connection, fields):
+    """Every other field stays with the admins, also when sent next to a card field."""
+    await store.async_load()
+    await store.async_save_room("living", {"thermostats": ["climate.living"]})
+    before = dict(store.get_room("living"))
+
+    await _save_room(ws_hass, user_connection, {"id": 6, "area_id": "living", **fields})
+
+    assert user_connection.send_error.call_args.args[1] == "unauthorized"
+    assert store.get_room("living") == before
+
+
+@pytest.mark.asyncio
+async def test_non_admin_cannot_create_a_room(ws_hass, store, user_connection):
+    await store.async_load()
+
+    await _save_room(ws_hass, user_connection, {"id": 7, "area_id": "new_room", "comfort_heat": 21.0})
+
+    assert user_connection.send_error.call_args.args[1] == "unauthorized"
+    assert store.get_room("new_room") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("area_id", ["nonexistent", "../../tmp/x"])
+async def test_analytics_for_an_unknown_room_is_not_found(ws_hass, store, connection, area_id):
+    """No history file is read for an id that is no stored room."""
+    await store.async_load()
+
+    with patch("custom_components.roommind.websocket_api.build_analytics_data") as build:
+        await _get_analytics(ws_hass, connection, {"id": 8, "area_id": area_id})
+
+    build.assert_not_called()
+    assert connection.send_error.call_args.args[1] == "not_found"
+
+
+@pytest.mark.parametrize("value", [4.9, 35.1, "nan", "inf", -40])
+@pytest.mark.parametrize("field", ["comfort_temp", "eco_temp", "comfort_heat", "comfort_cool", "eco_heat", "eco_cool"])
+def test_room_targets_stay_within_the_climate_entity_limits(field, value):
+    """5-35 °C like the room climate entity; nan/inf never reach the controller."""
+    import voluptuous as vol
+
+    schema = websocket_save_room._ws_schema
+    with pytest.raises(vol.Invalid):
+        schema({"type": "roommind/rooms/save", "id": 1, "area_id": "a", field: value})
+    assert schema({"type": "roommind/rooms/save", "id": 1, "area_id": "a", field: 35})[field] == 35.0
+
+
+@pytest.mark.parametrize("side", ["heat", "cool"])
+def test_custom_override_stays_within_the_climate_entity_limits(side):
+    import voluptuous as vol
+
+    schema = websocket_override_set._ws_schema
+    base = {"type": "roommind/override/set", "id": 1, "area_id": "a", "override_type": "custom"}
+    for value in (4.9, 35.1, "nan"):
+        with pytest.raises(vol.Invalid):
+            schema({**base, side: value})
+    assert schema({**base, side: 5})[side] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_save_room_room_fan_fields(ws_hass, store, connection):
+    """Room fan (#266): fan/switch/input_boolean and heat/cool/both; stored, defaults for new rooms."""
+    await store.async_load()
+    msg = {"type": "roommind/rooms/save", "area_id": "living"}
+    await _save_room(ws_hass, connection, {**msg, "id": 2, "comfort_heat": 21.0})
+    assert store.get_room("living")["room_fan_entity"] == ""
+    assert store.get_room("living")["room_fan_mode"] == "both"
+    await _save_room(ws_hass, connection, {**msg, "id": 3, "room_fan_entity": "fan.ceiling", "room_fan_mode": "heat"})
+    connection.send_error.assert_not_called()
+    assert store.get_room("living")["room_fan_entity"] == "fan.ceiling"
+    assert store.get_room("living")["room_fan_mode"] == "heat"
+
+
+@pytest.mark.asyncio
+async def test_save_room_ac_dry_enabled(ws_hass, store, connection):
+    """AC dry switch (#440): on for new rooms, stored when switched off."""
+    import voluptuous as vol
+
+    await store.async_load()
+    msg = {"type": "roommind/rooms/save", "area_id": "living"}
+    await _save_room(ws_hass, connection, {**msg, "id": 2, "comfort_heat": 21.0})
+    assert store.get_room("living")["ac_dry_enabled"] is True
+    await _save_room(ws_hass, connection, {**msg, "id": 3, "ac_dry_enabled": False})
+    connection.send_error.assert_not_called()
+    assert store.get_room("living")["ac_dry_enabled"] is False
+    with pytest.raises(vol.Invalid):
+        websocket_save_room._ws_schema({**msg, "id": 4, "ac_dry_enabled": "maybe"})
+
+
+def test_room_fan_schema():
+    """Room fan (#266): fan/switch/input_boolean, mode heat/cool/both."""
+    import voluptuous as vol
+
+    schema = websocket_save_room._ws_schema
+    base = {"type": "roommind/rooms/save", "id": 1, "area_id": "living"}
+    for eid in ("", "fan.ceiling", "switch.plug", "input_boolean.fan"):
+        assert schema({**base, "room_fan_entity": eid})["room_fan_entity"] == eid
+    for mode in ("heat", "cool", "both"):
+        assert schema({**base, "room_fan_mode": mode})["room_fan_mode"] == mode
+    for bad in ({"room_fan_entity": "climate.living"}, {"room_fan_mode": "dry"}, {"room_fan_mode": ""}):
+        with pytest.raises(vol.Invalid):
+            schema({**base, **bad})
+
+
+@pytest.mark.asyncio
+async def test_save_room_room_fan_rejects_own_entity(ws_hass, store, connection):
+    await store.async_load()
+    msg = {"id": 2, "type": "roommind/rooms/save", "area_id": "living"}
+    await _save_room(ws_hass, connection, {**msg, "room_fan_entity": "switch.roommind_living_climate_control"})
+    connection.send_error.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_away_temperature_schema():
+    """presence_away_action accepts "away"; a room takes away levels in range, or null for eco."""
+    import voluptuous as vol
+
+    settings = websocket_save_settings._ws_schema
+    assert (
+        settings({"id": 1, "type": "roommind/settings/save", "presence_away_action": "away"})["presence_away_action"]
+        == "away"
+    )
+    room = websocket_save_room._ws_schema
+    base = {"id": 1, "type": "roommind/rooms/save", "area_id": "lr"}
+    assert room({**base, "away_heat": "16"})["away_heat"] == 16.0
+    assert room({**base, "away_heat": None, "away_cool": None})["away_cool"] is None
+    with pytest.raises(vol.Invalid):
+        room({**base, "away_heat": float("nan")})
+
+
+@pytest.mark.asyncio
+async def test_save_room_stores_away_levels(ws_hass, store, connection):
+    await store.async_load()
+    await _save_room(ws_hass, connection, {"id": 1, "type": "roommind/rooms/save", "area_id": "lr", "away_heat": 16.0})
+    assert store.get_room("lr")["away_heat"] == 16.0
+    await _save_room(ws_hass, connection, {"id": 2, "type": "roommind/rooms/save", "area_id": "lr", "away_heat": None})
+    assert store.get_room("lr")["away_heat"] is None
+
+
+@pytest.mark.asyncio
+async def test_save_settings_compressor_master_option_defaults_are_not_stored(ws_hass, store, connection):
+    """Groups without the master options stay readable for older releases."""
+    await store.async_load()
+    group = {"id": "g1", "name": "Boiler", "members": ["climate.trv1"], "master_entity": "switch.boiler"}
+    validated = websocket_save_settings._ws_schema(
+        {
+            "id": 32,
+            "type": "roommind/settings/save",
+            "compressor_groups": [{**group, "min_rooms": 1, "run_on_seconds": 0}],
+        }
+    )
+    await _save_settings(ws_hass, connection, validated)
+    saved = store.get_settings()["compressor_groups"][0]
+    for key in ("min_rooms", "start_delay_seconds", "run_on_seconds", "on_temperature", "off_temperature", "off_mode"):
+        assert key not in saved
+
+
+@pytest.mark.asyncio
+async def test_save_settings_compressor_master_not_roommind_itself(ws_hass, store, connection):
+    """RoomMind's own switches cannot be a main device: idle would switch RoomMind off."""
+    await store.async_load()
+    group = {"id": "g1", "name": "G", "members": ["climate.trv1"], "master_entity": "switch.roommind_climate_control"}
+    validated = websocket_save_settings._ws_schema(
+        {"id": 33, "type": "roommind/settings/save", "compressor_groups": [group]}
+    )
+    await _save_settings(ws_hass, connection, validated)
+    assert connection.send_error.call_args[0][1] == "invalid_master_entity"

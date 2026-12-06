@@ -7,7 +7,9 @@ import { customElement, property } from "lit/decorators.js";
 import type { HomeAssistant, HassEntity } from "../../types";
 import { localize } from "../../utils/localize";
 import { tempUnit } from "../../utils/temperature";
-import "../shared/rs-toggle-row";
+import { formatNumber, formatPercent } from "../../utils/format";
+import "../shared/rs-info-icon";
+import "../shared/rs-field";
 
 @customElement("rs-settings-sensors")
 export class RsSettingsSensors extends RsSettingsBase {
@@ -61,8 +63,7 @@ export class RsSettingsSensors extends RsSettingsBase {
               outdoorTemp !== null
                 ? html`<div class="current-value">
                     ${localize("settings.outdoor_current", l, {
-                      temp: outdoorTemp.toFixed(1),
-                      unit: tempUnit(this.hass),
+                      temp: `${formatNumber(outdoorTemp, this.hass, 1)}\u00a0${tempUnit(this.hass)}`,
                     })}
                   </div>`
                 : this.outdoorTempSensor
@@ -89,7 +90,7 @@ export class RsSettingsSensors extends RsSettingsBase {
               outdoorHumidity !== null
                 ? html`<div class="current-value">
                     ${localize("settings.outdoor_humidity_current", l, {
-                      value: String(outdoorHumidity),
+                      value: formatPercent(outdoorHumidity, this.hass),
                     })}
                   </div>`
                 : this.outdoorHumiditySensor
@@ -103,27 +104,35 @@ export class RsSettingsSensors extends RsSettingsBase {
       </div>
 
       <div class="settings-section">
-        <ha-entity-picker
-          .hass=${this.hass}
-          .value=${this.weatherEntity}
-          .includeDomains=${["weather"]}
-          .label=${localize("settings.weather_entity", l)}
-          allow-custom-entity
-          @value-changed=${(e: CustomEvent) => {
-            const v = (e.detail?.value as string) ?? "";
-            if (v !== this.weatherEntity) this._fire("weatherEntity", v);
-          }}
-        ></ha-entity-picker>
-        <span class="field-hint">${localize("settings.weather_entity_hint", l)}</span>
+        <rs-field .info=${localize("settings.weather_entity_hint", l)}>
+          <ha-entity-picker
+            .hass=${this.hass}
+            .value=${this.weatherEntity}
+            .includeDomains=${["weather"]}
+            .label=${localize("settings.weather_entity", l)}
+            allow-custom-entity
+            @value-changed=${(e: CustomEvent) => {
+              const v = (e.detail?.value as string) ?? "";
+              if (v !== this.weatherEntity) this._fire("weatherEntity", v);
+            }}
+          ></ha-entity-picker>
+        </rs-field>
       </div>
 
       <div class="settings-section">
-        <rs-toggle-row
-          .label=${localize("settings.outdoor_unavailable_notify", l)}
-          .hint=${localize("settings.outdoor_unavailable_notify_hint", l)}
+        <rs-list-row
+          switch
+          wrap
+          .heading=${localize("settings.outdoor_unavailable_notify", l)}
           .checked=${this.outdoorUnavailableNotify}
-          @toggle-changed=${(e: CustomEvent) => this._fire("outdoorUnavailableNotify", e.detail)}
-        ></rs-toggle-row>
+          @toggle-changed=${(e: CustomEvent<boolean>) =>
+            this._fire("outdoorUnavailableNotify", e.detail)}
+        >
+          <rs-info-icon
+            slot="end"
+            .text=${localize("settings.outdoor_unavailable_notify_hint", l)}
+          ></rs-info-icon>
+        </rs-list-row>
       </div>
     `;
   }
@@ -134,18 +143,21 @@ export class RsSettingsSensors extends RsSettingsBase {
       .sensor-grid {
         display: grid;
         grid-template-columns: 1fr 1fr;
-        gap: 16px;
+        gap: var(--rs-space-4);
+      }
+      .sensor-field {
+        min-width: 0;
       }
       .current-value {
-        margin-top: 8px;
-        font-size: 14px;
+        margin-top: var(--rs-space-2);
+        font-size: var(--rs-font-md);
         color: var(--primary-text-color);
       }
       .current-value.muted {
         color: var(--secondary-text-color);
       }
 
-      @media (max-width: 600px) {
+      @container (max-width: 520px) {
         .sensor-grid {
           grid-template-columns: 1fr;
         }

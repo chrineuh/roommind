@@ -1,5 +1,4 @@
 import { LitElement, html, css, nothing } from "lit";
-import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { customElement, property, state } from "lit/decorators.js";
 import type {
   HomeAssistant,
@@ -11,50 +10,261 @@ import type {
   DeviceConfig,
   DeviceType,
   DeviceRole,
+  RoomFanMode,
+  PresenceAwayAction,
+  OverrideDurationMode,
 } from "../types";
-import "./rs-hero-status";
-import "./rs-climate-mode-selector";
+import "./room-detail/rs-room-hero";
 import "./rs-schedule-settings";
+import type { ScheduleCardPart } from "./rs-schedule-settings";
+import "./room-detail/rs-target-temps";
+import "./room-detail/rs-price-shift";
 import "./rs-device-section";
 import "./rs-sensor-section";
-import "./rs-section-card";
 import "./rs-override-section";
 import "./rs-presence-section";
 import "./rs-covers-section";
 import "./rs-heat-source-section";
 import "./rs-thermostat-card";
-import "./rs-schedule-editor";
-import "./rs-quick-temps";
-import type { RsQuickTemps, QuickTempField } from "./rs-quick-temps";
-import "../components/shared/rs-toggle-row";
-import "../components/shared/rs-toggle-card";
-import "../components/shared/rs-edit-dialog";
-import "../components/shared/rs-info-icon";
-import { localize } from "../utils/localize";
+import "./shared/rs-edit-dialog";
+import "./shared/rs-confirm-dialog";
+import "./shared/rs-list-card";
+import "./shared/rs-list-row";
+import "./shared/rs-segmented";
+import "./shared/rs-field";
+import "./shared/rs-number-field";
+import {
+  coversHelp,
+  devicesHelp,
+  editDialogHelpStyles,
+  presenceHelp,
+  heatSourceHelp,
+  priceHelp,
+  scheduleHelp,
+  sensorsHelp,
+  temperaturesHelp,
+} from "./room-detail/edit-dialog-help";
+import { localize, type TranslationKey } from "../utils/localize";
+import { errorText } from "../utils/errors";
+import { showToast } from "../utils/toast";
 import { fireSaveStatus } from "../utils/events";
-import { resolveHeatingSystemType } from "../utils/device-utils";
-import { DEFAULT_OCCUPANCY_ECO_DELAY } from "../utils/constants";
-import type { RsOverrideSection } from "./rs-override-section";
+import { deviceAbilities, modeFits, resolveHeatingSystemType } from "../utils/device-utils";
+import { preheatSides, type PreheatSides } from "../utils/preheat-sides";
+import { DEFAULT_CO2_THRESHOLD, DEFAULT_OCCUPANCY_ECO_DELAY } from "../utils/constants";
+import { NO_OVERRIDE, type EffectiveOverride } from "../utils/override";
+import { tokens } from "../styles/tokens";
 import { targetsFromServiceData, writeDayTemperature } from "../utils/schedule-write";
-import { toCelsius, toDisplay } from "../utils/temperature";
+import { toCelsius } from "../utils/temperature";
 
-const CONTROL_DOCS_URL =
-  "https://github.com/snazzybean/roommind/blob/main/docs/control-and-devices.md";
+type EditableSection =
+  ScheduleCardPart | "devices" | "sensors" | "presence" | "covers" | "heatSource";
 
-const SAVE_DEBOUNCE_MS = 500;
-const SAVE_RETRY_DELAY_MS = 2000;
-const SAVE_MAX_RETRIES = 3;
+type RoomFields = Record<string, unknown>;
 
-type EditableSection = "schedule" | "devices" | "sensors" | "presence" | "covers" | "heatSource";
+/** One stored room field: the state property it is read into and how it goes out again. */
+interface RoomFieldSync {
+  prop: string;
+  read: (c: RoomConfig | null) => unknown;
+  toState?: (value: unknown) => unknown;
+  toPayload?: (state: unknown) => unknown;
+}
+
+const plain = (prop: string, read: (c: RoomConfig | null) => unknown): RoomFieldSync => ({
+  prop,
+  read,
+});
+const asSet = (prop: string, read: (c: RoomConfig | null) => string[]): RoomFieldSync => ({
+  prop,
+  read,
+  toState: (value) => new Set(value as string[]),
+  toPayload: (state) => [...(state as Set<string>)],
+});
+
+function configDevices(c: RoomConfig): DeviceConfig[] {
+  if (c.devices?.length) return [...c.devices];
+  return [
+    ...(c.thermostats ?? []).map((eid) => ({
+      entity_id: eid,
+      type: "trv" as DeviceType,
+      role: "auto" as DeviceRole,
+      heating_system_type: c.heating_system_type ?? "",
+    })),
+    ...(c.acs ?? []).map((eid) => ({
+      entity_id: eid,
+      type: "ac" as DeviceType,
+      role: "auto" as DeviceRole,
+    })),
+  ];
+}
+
+/**
+ * Every room field the page edits. A poll adopts a field changed elsewhere (dashboard card,
+ * room climate entity, a second tab) unless it was changed here too, and a save sends only the
+ * fields changed here, so neither writes a stale copy back.
+ */
+const ROOM_FIELDS: [string, RoomFieldSync][] = [
+  ["devices", plain("_devices", (c) => (c ? configDevices(c) : []))],
+  ["temperature_sensor", plain("_selectedTempSensor", (c) => c?.temperature_sensor ?? "")],
+  ["humidity_sensor", plain("_selectedHumiditySensor", (c) => c?.humidity_sensor ?? "")],
+  ["occupancy_sensors", asSet("_selectedOccupancySensors", (c) => c?.occupancy_sensors ?? [])],
+  [
+    "occupancy_eco_enabled",
+    plain("_occupancyEcoEnabled", (c) => c?.occupancy_eco_enabled ?? false),
+  ],
+  [
+    "occupancy_eco_delay",
+    plain("_occupancyEcoDelay", (c) => c?.occupancy_eco_delay ?? DEFAULT_OCCUPANCY_ECO_DELAY),
+  ],
+  ["co2_sensor", plain("_co2Sensor", (c) => c?.co2_sensor ?? "")],
+  ["co2_threshold", plain("_co2Threshold", (c) => c?.co2_threshold ?? DEFAULT_CO2_THRESHOLD)],
+  ["voc_sensor", plain("_vocSensor", (c) => c?.voc_sensor ?? "")],
+  ["voc_threshold", plain("_vocThreshold", (c) => c?.voc_threshold ?? null)],
+  ["ventilation_entity", plain("_ventilationEntity", (c) => c?.ventilation_entity ?? "")],
+  ["humidity_max", plain("_humidityMax", (c) => c?.humidity_max ?? null)],
+  ["humidity_min", plain("_humidityMin", (c) => c?.humidity_min ?? null)],
+  ["dehumidifier_entity", plain("_dehumidifierEntity", (c) => c?.dehumidifier_entity ?? "")],
+  ["humidifier_entity", plain("_humidifierEntity", (c) => c?.humidifier_entity ?? "")],
+  ["solar_sensor", plain("_solarSensor", (c) => c?.solar_sensor ?? "")],
+  ["room_fan_entity", plain("_roomFanEntity", (c) => c?.room_fan_entity ?? "")],
+  ["room_fan_mode", plain("_roomFanMode", (c) => c?.room_fan_mode ?? "both")],
+  ["ac_dry_enabled", plain("_acDryEnabled", (c) => c?.ac_dry_enabled ?? true)],
+  ["preheat_enabled", plain("_preheatEnabled", (c) => c?.preheat_enabled ?? true)],
+  ["mold_enabled", plain("_moldEnabled", (c) => c?.mold_enabled ?? true)],
+  [
+    "mold_prevention_intensity",
+    plain("_moldPreventionIntensity", (c) => c?.mold_prevention_intensity ?? ""),
+  ],
+  [
+    "override_duration_mode",
+    plain("_overrideDurationMode", (c) => c?.override_duration_mode ?? "schedule"),
+  ],
+  [
+    "override_duration_minutes",
+    plain("_overrideDurationMinutes", (c) => c?.override_duration_minutes ?? 120),
+  ],
+  [
+    "follow_device_setpoint",
+    plain("_followDeviceSetpoint", (c) => c?.follow_device_setpoint ?? false),
+  ],
+  ["price_shift", plain("_priceShift", (c) => c?.price_shift ?? 0)],
+  ["window_sensors", asSet("_selectedWindowSensors", (c) => c?.window_sensors ?? [])],
+  ["window_open_delay", plain("_windowOpenDelay", (c) => c?.window_open_delay ?? 0)],
+  ["window_close_delay", plain("_windowCloseDelay", (c) => c?.window_close_delay ?? 0)],
+  ["climate_mode", plain("_climateMode", (c) => c?.climate_mode ?? "auto")],
+  ["schedules", plain("_schedules", (c) => c?.schedules ?? [])],
+  [
+    "schedule_selector_entity",
+    plain("_scheduleSelectorEntity", (c) => c?.schedule_selector_entity ?? ""),
+  ],
+  ["comfort_heat", plain("_comfortHeat", (c) => c?.comfort_heat ?? c?.comfort_temp ?? 21.0)],
+  ["comfort_cool", plain("_comfortCool", (c) => c?.comfort_cool ?? 24.0)],
+  ["eco_heat", plain("_ecoHeat", (c) => c?.eco_heat ?? c?.eco_temp ?? 17.0)],
+  ["eco_cool", plain("_ecoCool", (c) => c?.eco_cool ?? 27.0)],
+  ["away_heat", plain("_awayHeat", (c) => c?.away_heat ?? null)],
+  ["show_thermostat", plain("_showThermostat", (c) => c?.show_thermostat ?? true)],
+  [
+    "thermostat_writes_schedule",
+    plain("_thermostatWritesSchedule", (c) => c?.thermostat_writes_schedule ?? true),
+  ],
+  ["away_cool", plain("_awayCool", (c) => c?.away_cool ?? null)],
+  [
+    "presence_persons",
+    {
+      ...plain("_selectedPresencePersons", (c) => c?.presence_persons ?? []),
+      toPayload: (state) => (state as string[]).filter((p) => p),
+    },
+  ],
+  ["display_name", plain("_displayName", (c) => c?.display_name ?? "")],
+  ["covers", asSet("_selectedCovers", (c) => c?.covers ?? [])],
+  [
+    "climate_control_enabled",
+    plain("_climateControlEnabled", (c) => c?.climate_control_enabled ?? true),
+  ],
+  ["covers_auto_enabled", plain("_coversAutoEnabled", (c) => c?.covers_auto_enabled ?? false)],
+  [
+    "covers_deploy_threshold",
+    plain("_coversDeployThreshold", (c) => c?.covers_deploy_threshold ?? 1.5),
+  ],
+  ["covers_min_position", plain("_coversMinPosition", (c) => c?.covers_min_position ?? 0)],
+  [
+    "covers_override_minutes",
+    plain("_coversOverrideMinutes", (c) => c?.covers_override_minutes ?? 60),
+  ],
+  ["cover_schedules", plain("_coverSchedules", (c) => c?.cover_schedules ?? [])],
+  [
+    "cover_schedule_selector_entity",
+    plain("_coverScheduleSelectorEntity", (c) => c?.cover_schedule_selector_entity ?? ""),
+  ],
+  ["covers_night_close", plain("_coversNightClose", (c) => c?.covers_night_close ?? false)],
+  ["covers_night_position", plain("_coversNightPosition", (c) => c?.covers_night_position ?? 0)],
+  ["covers_snap_deploy", plain("_coversSnapDeploy", (c) => c?.covers_snap_deploy ?? false)],
+  ["covers_window_hold", plain("_coversWindowHold", (c) => c?.covers_window_hold ?? false)],
+  ["cover_orientations", plain("_coverOrientations", (c) => c?.cover_orientations ?? {})],
+  [
+    "covers_night_close_elevation",
+    plain("_coversNightCloseElevation", (c) => c?.covers_night_close_elevation ?? 0),
+  ],
+  [
+    "covers_night_close_offset_minutes",
+    plain("_coversNightCloseOffsetMinutes", (c) => c?.covers_night_close_offset_minutes ?? 0),
+  ],
+  [
+    "covers_outdoor_min_temp",
+    plain("_coversOutdoorMinTemp", (c) => c?.covers_outdoor_min_temp ?? 10),
+  ],
+  ["cover_min_positions", plain("_coverMinPositions", (c) => c?.cover_min_positions ?? {})],
+  ["ignore_presence", plain("_ignorePresence", (c) => c?.ignore_presence ?? false)],
+  ["is_outdoor", plain("_isOutdoor", (c) => c?.is_outdoor ?? false)],
+  [
+    "valve_protection_exclude",
+    asSet("_valveProtectionExclude", (c) => c?.valve_protection_exclude ?? []),
+  ],
+  [
+    "heat_source_orchestration",
+    plain("_heatSourceOrchestration", (c) => c?.heat_source_orchestration ?? false),
+  ],
+  [
+    "heat_source_primary_delta",
+    plain("_heatSourcePrimaryDelta", (c) => c?.heat_source_primary_delta ?? 1.5),
+  ],
+  [
+    "heat_source_outdoor_threshold",
+    plain("_heatSourceOutdoorThreshold", (c) => c?.heat_source_outdoor_threshold ?? 5.0),
+  ],
+  [
+    "heat_source_ac_min_outdoor",
+    plain("_heatSourceAcMinOutdoor", (c) => c?.heat_source_ac_min_outdoor ?? -15.0),
+  ],
+  [
+    "heat_source_price_aware",
+    plain("_heatSourcePriceAware", (c) => c?.heat_source_price_aware ?? false),
+  ],
+];
+
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * How long a field saved here ignores polls that still show the old value. Covers a poll read
+ * before the save; the backend may also store a value differently (devices get defaults), which
+ * is taken over after this time.
+ */
+const UNCONFIRMED_MS = 15_000;
 
 @customElement("rs-room-detail")
 export class RsRoomDetail extends LitElement {
   @property({ attribute: false }) public area!: HassArea;
   @property({ attribute: false }) public config: RoomConfig | null = null;
+  /** All rooms, so the schedule lists can say where else a helper is used. */
+  @property({ attribute: false }) public rooms: Record<string, RoomConfig> = {};
   @property({ attribute: false }) public hass!: HomeAssistant;
   @property({ type: Boolean }) public presenceEnabled = false;
+  /** A price source is set in the settings: shows the per-room price options. */
+  @property({ type: Boolean }) public priceConfigured = false;
   @property({ attribute: false }) public presencePersons: string[] = [];
   @property({ type: Boolean }) public climateControlActive = true;
+  /** Global: what rooms do while their schedule is off / everybody is away. */
+  @property({ type: String }) public scheduleOffAction: "eco" | "off" = "eco";
+  @property({ type: String }) public presenceAwayAction: PresenceAwayAction = "eco";
 
   @property({ type: Boolean }) public valveProtectionEnabled = false;
   @property({ type: String }) public controlMode: "mpc" | "bangbang" = "mpc";
@@ -62,6 +272,12 @@ export class RsRoomDetail extends LitElement {
   @property({ type: Number }) public coilDryMinutes = 20;
   @property({ type: String }) public coilDryMode = "fan_only";
   @property({ type: String }) public coilDryFanMode = "low";
+  @property({ attribute: false }) public outdoorTemp: number | null = null;
+  @property({ type: Boolean }) public vacationActive = false;
+  @property({ attribute: false }) public vacationUntil: number | null = null;
+  @property({ type: Boolean }) public moldDetectionEnabled = false;
+  @property({ type: Boolean }) public moldPreventionEnabled = false;
+  @property({ type: String }) public moldPreventionIntensityGlobal = "medium";
 
   @state() private _devices: DeviceConfig[] = [];
   @state() private _selectedTempSensor = "";
@@ -70,7 +286,26 @@ export class RsRoomDetail extends LitElement {
   @state() private _occupancyEcoEnabled = false;
   @state() private _preheatEnabled = true;
   @state() private _followDeviceSetpoint = false;
+  @state() private _overrideDurationMode: OverrideDurationMode = "schedule";
+  @state() private _overrideDurationMinutes = 120;
+  @state() private _priceShift = 0;
+  @state() private _heatSourcePriceAware = false;
   @state() private _occupancyEcoDelay = DEFAULT_OCCUPANCY_ECO_DELAY;
+  @state() private _co2Sensor = "";
+  @state() private _co2Threshold = DEFAULT_CO2_THRESHOLD;
+  @state() private _vocSensor = "";
+  @state() private _vocThreshold: number | null = null;
+  @state() private _ventilationEntity = "";
+  @state() private _humidityMax: number | null = null;
+  @state() private _humidityMin: number | null = null;
+  @state() private _dehumidifierEntity = "";
+  @state() private _humidifierEntity = "";
+  @state() private _solarSensor = "";
+  @state() private _roomFanEntity = "";
+  @state() private _roomFanMode: RoomFanMode = "both";
+  @state() private _acDryEnabled = true;
+  @state() private _moldEnabled = true;
+  @state() private _moldPreventionIntensity = "";
   @state() private _selectedWindowSensors: Set<string> = new Set();
   @state() private _windowOpenDelay = 0;
   @state() private _windowCloseDelay = 0;
@@ -80,6 +315,10 @@ export class RsRoomDetail extends LitElement {
   @state() private _comfortHeat = 21.0;
   @state() private _comfortCool = 24.0;
   @state() private _ecoHeat = 17.0;
+  @state() private _showThermostat = true;
+  @state() private _thermostatWritesSchedule = true;
+  @state() private _awayHeat: number | null = null;
+  @state() private _awayCool: number | null = null;
   @state() private _ecoCool = 27.0;
   @state() private _error = "";
   @state() private _dirty = false;
@@ -106,132 +345,91 @@ export class RsRoomDetail extends LitElement {
   @state() private _isOutdoor = false;
   @state() private _valveProtectionExclude: Set<string> = new Set();
   @state() private _climateControlEnabled = true;
-  @state() private _showThermostat = true;
-  @state() private _thermostatWritesSchedule = true;
-  @state() private _awayHeat: number | null = null;
-  /** Schedule open in the weekly editor: null = closed, "" = new schedule. */
-  @state() private _scheduleEditorEntity: string | null = null;
   @state() private _heatSourceOrchestration = false;
   @state() private _heatSourcePrimaryDelta = 1.5;
   @state() private _heatSourceOutdoorThreshold = 5.0;
   @state() private _heatSourceAcMinOutdoor = -15.0;
   @state() private _optimisticCoverResume = false;
+  /** Override as the override control shows it (optimistic until the poll confirms). */
+  @state() private _override: EffectiveOverride = NO_OVERRIDE;
+  /** Device the device dialog opens with. */
+  @state() private _focusDevice = "";
+  @state() private _confirmDelete = false;
+  @state() private _deleting = false;
+  @state() private _deleteError = "";
 
   private _prevAreaId: string | null = null;
+  /** Room fields as last read from the config (null before the room is stored). */
+  private _stored: RoomFields | null = null;
+  /** Room the `_stored` fields belong to: a save that ends after a room switch must not touch them. */
+  private _storedArea: string | null = null;
+  /** Fields saved here that no poll has shown yet: an answer read before the save is ignored for them. */
+  private _unconfirmed = new Map<string, { value: unknown; at: number }>();
   private _saveDebounce?: ReturnType<typeof setTimeout>;
-  /** Save currently on the wire; saves run one after another so the last edit always wins. */
-  private _saveInFlight: Promise<void> | null = null;
-  /** Bumped on every edit; a save only clears _dirty when no edit happened while it ran. */
-  private _editSeq = 0;
-  private _saveRetries = 0;
 
-  static styles = css`
-    :host {
-      display: block;
-      max-width: 2400px;
-      margin: 0 auto;
-    }
-
-    .detail-layout {
-      display: flex;
-      flex-direction: column;
-      gap: 16px;
-    }
-
-    .detail-grid {
-      column-count: 3;
-      column-width: 360px;
-      column-gap: 16px;
-      column-fill: balance;
-    }
-
-    .detail-grid > * {
-      display: block;
-      width: 100%;
-      break-inside: avoid;
-      page-break-inside: avoid;
-      margin-bottom: 16px;
-    }
-
-    @media (min-width: 1900px) {
-      .detail-grid {
-        column-count: 4;
+  static styles = [
+    tokens,
+    editDialogHelpStyles,
+    css`
+      :host {
+        display: block;
+        max-width: 1240px;
+        margin: 0 auto;
       }
-    }
 
-    /* Section cards handled by rs-section-card */
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: var(--rs-space-4);
+        align-items: start;
+      }
 
-    /* YAML code block for info panels (slotted into edit dialogs) */
-    .yaml-block {
-      background: var(--code-editor-background-color, rgba(0, 0, 0, 0.35));
-      border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.12));
-      border-radius: 6px;
-      padding: 10px 14px;
-      margin: 8px 0;
-      font-family: var(--code-font-family, monospace);
-      font-size: 12px;
-      line-height: 1.6;
-      white-space: pre;
-      overflow-x: auto;
-      color: var(--primary-text-color);
-    }
-    .yaml-key {
-      color: #82aaff;
-    }
-    .yaml-value {
-      color: #e2a76a;
-    }
+      .col {
+        display: flex;
+        flex-direction: column;
+        gap: var(--rs-space-4);
+        min-width: 0;
+      }
 
-    /* Actions */
-    .actions {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-top: 8px;
-      margin-bottom: 24px;
-    }
+      @media (min-width: 960px) {
+        .layout {
+          grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+        }
 
-    .error {
-      color: var(--error-color, #d32f2f);
-      font-size: 13px;
-      margin-top: 8px;
-    }
+        /* sticky only while it fits; a taller column scrolls with the page */
+        .col.left {
+          position: sticky;
+          top: var(--rs-sticky-top, 72px);
+          max-height: calc(100vh - var(--rs-sticky-top, 72px) - 16px);
+          overflow-y: auto;
+          overscroll-behavior: contain;
+          scrollbar-width: thin;
+        }
+      }
 
-    .field-hint {
-      color: var(--secondary-text-color);
-      font-size: 12px;
-    }
+      .mode {
+        padding: var(--rs-space-1) var(--rs-space-4) var(--rs-space-4);
+      }
 
-    .exceptions-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      background: none;
-      border: none;
-      padding: 8px 0 0;
-      margin: 0;
-      cursor: pointer;
-      font-size: 13px;
-      color: var(--primary-color);
-      font-family: inherit;
-    }
+      .mode-label {
+        font-size: var(--rs-font-sm);
+        color: var(--secondary-text-color);
+        margin: var(--rs-space-2) 0 6px;
+      }
 
-    .exceptions-link:hover {
-      text-decoration: underline;
-    }
+      .mode-desc {
+        font-size: var(--rs-font-sm);
+        color: var(--secondary-text-color);
+        margin-top: var(--rs-space-2);
+        line-height: 1.4;
+      }
 
-    .helper-link {
-      display: inline-block;
-      margin-top: 12px;
-      color: var(--primary-color);
-      font-size: 12px;
-      text-decoration: none;
-    }
-
-    .helper-link:hover {
-      text-decoration: underline;
-    }
-  `;
+      .error {
+        color: var(--rs-err-text);
+        font-size: 13px;
+      }
+    `,
+  ];
 
   connectedCallback() {
     super.connectedCallback();
@@ -240,19 +438,14 @@ export class RsRoomDetail extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
-    // Leaving the room view must not drop an edit that is still waiting for the debounce.
+    // Leaving the room within the debounce: send the change instead of dropping it
     this._flushSave();
   }
 
-  willUpdate(changedProps: Map<string, unknown>) {
-    // Switching rooms: write the pending edit to the room it belongs to before
-    // _initFromConfig() replaces the local state with the next room's config.
-    if (changedProps.has("area") || changedProps.has("config")) {
-      const currentAreaId = this.config?.area_id ?? this.area?.area_id ?? null;
-      if (this._prevAreaId !== null && currentAreaId !== this._prevAreaId) {
-        this._flushSave(this._prevAreaId);
-      }
-    }
+  willUpdate() {
+    const currentAreaId = this.config?.area_id ?? this.area?.area_id ?? null;
+    // The same element shows another room: the old room's pending edits go to the old room
+    if (this._prevAreaId && currentAreaId !== this._prevAreaId) this._flushSave(this._prevAreaId);
   }
 
   updated(changedProps: Map<string, unknown>) {
@@ -262,11 +455,9 @@ export class RsRoomDetail extends LitElement {
     if (areaChanged) {
       this._initFromConfig();
       this._prevAreaId = currentAreaId;
-    } else if (changedProps.has("config") && !this._dirty) {
-      const prevConfig = changedProps.get("config") as RoomConfig | null | undefined;
-      if (prevConfig === null || prevConfig === undefined) {
-        this._initFromConfig();
-      }
+    } else if (changedProps.has("config") && this.config) {
+      if (this._stored === null && !this._dirty) this._initFromConfig();
+      else this._adoptFromConfig();
     }
 
     if (
@@ -279,483 +470,588 @@ export class RsRoomDetail extends LitElement {
   }
 
   private _initFromConfig() {
-    if (this.config) {
-      if (this.config.devices?.length) {
-        this._devices = [...this.config.devices];
-      } else {
-        this._devices = [
-          ...(this.config.thermostats ?? []).map((eid) => ({
-            entity_id: eid,
-            type: "trv" as DeviceType,
-            role: "auto" as DeviceRole,
-            heating_system_type: this.config!.heating_system_type ?? "",
-          })),
-          ...(this.config.acs ?? []).map((eid) => ({
-            entity_id: eid,
-            type: "ac" as DeviceType,
-            role: "auto" as DeviceRole,
-          })),
-        ];
-      }
-      this._selectedTempSensor = this.config.temperature_sensor;
-      this._selectedHumiditySensor = this.config.humidity_sensor ?? "";
-      this._selectedOccupancySensors = new Set(this.config.occupancy_sensors ?? []);
-      this._occupancyEcoEnabled = this.config.occupancy_eco_enabled ?? false;
-      this._preheatEnabled = this.config.preheat_enabled ?? true;
-      this._followDeviceSetpoint = this.config.follow_device_setpoint ?? false;
-      this._occupancyEcoDelay = this.config.occupancy_eco_delay ?? DEFAULT_OCCUPANCY_ECO_DELAY;
-      this._selectedWindowSensors = new Set(this.config.window_sensors ?? []);
-      this._windowOpenDelay = this.config.window_open_delay ?? 0;
-      this._windowCloseDelay = this.config.window_close_delay ?? 0;
-      this._climateMode = this.config.climate_mode;
-      this._schedules = this.config.schedules ?? [];
-      this._scheduleSelectorEntity = this.config.schedule_selector_entity ?? "";
-      this._comfortHeat = this.config.comfort_heat ?? this.config.comfort_temp ?? 21.0;
-      this._comfortCool = this.config.comfort_cool ?? 24.0;
-      this._ecoHeat = this.config.eco_heat ?? this.config.eco_temp ?? 17.0;
-      this._ecoCool = this.config.eco_cool ?? 27.0;
-      this._selectedPresencePersons = this.config.presence_persons ?? [];
-      this._displayName = this.config.display_name ?? "";
-      this._selectedCovers = new Set(this.config.covers ?? []);
-      this._coversAutoEnabled = this.config.covers_auto_enabled ?? false;
-      this._coversDeployThreshold = this.config.covers_deploy_threshold ?? 1.5;
-      this._coversMinPosition = this.config.covers_min_position ?? 0;
-      this._coversOverrideMinutes = this.config.covers_override_minutes ?? 60;
-      this._coverSchedules = this.config.cover_schedules ?? [];
-      this._coverScheduleSelectorEntity = this.config.cover_schedule_selector_entity ?? "";
-      this._coversNightClose = this.config.covers_night_close ?? false;
-      this._coversNightPosition = this.config.covers_night_position ?? 0;
-      this._coversSnapDeploy = this.config.covers_snap_deploy ?? false;
-      this._coversWindowHold = this.config.covers_window_hold ?? false;
-      this._coverOrientations = this.config.cover_orientations ?? {};
-      this._coversNightCloseElevation = this.config.covers_night_close_elevation ?? 0;
-      this._coversNightCloseOffsetMinutes = this.config.covers_night_close_offset_minutes ?? 0;
-      this._coversOutdoorMinTemp = this.config.covers_outdoor_min_temp ?? 10;
-      this._coverMinPositions = this.config.cover_min_positions ?? {};
-      this._ignorePresence = this.config.ignore_presence ?? false;
-      this._isOutdoor = this.config.is_outdoor ?? false;
-      this._valveProtectionExclude = new Set(this.config.valve_protection_exclude ?? []);
-      this._climateControlEnabled = this.config.climate_control_enabled ?? true;
-      this._showThermostat = this.config.show_thermostat ?? true;
-      this._thermostatWritesSchedule = this.config.thermostat_writes_schedule ?? true;
-      this._awayHeat = this.config.away_heat ?? null;
-      this._heatSourceOrchestration = this.config.heat_source_orchestration ?? false;
-      this._heatSourcePrimaryDelta = this.config.heat_source_primary_delta ?? 1.5;
-      this._heatSourceOutdoorThreshold = this.config.heat_source_outdoor_threshold ?? 5.0;
-      this._heatSourceAcMinOutdoor = this.config.heat_source_ac_min_outdoor ?? -15.0;
-    } else {
-      this._devices = [];
-      this._selectedTempSensor = "";
-      this._selectedHumiditySensor = "";
-      this._selectedOccupancySensors = new Set();
-      this._occupancyEcoEnabled = false;
-      this._preheatEnabled = true;
-      this._followDeviceSetpoint = false;
-      this._occupancyEcoDelay = DEFAULT_OCCUPANCY_ECO_DELAY;
-      this._selectedWindowSensors = new Set();
-      this._windowOpenDelay = 0;
-      this._windowCloseDelay = 0;
-      this._climateMode = "auto";
-      this._schedules = [];
-      this._scheduleSelectorEntity = "";
-      this._comfortHeat = 21.0;
-      this._comfortCool = 24.0;
-      this._ecoHeat = 17.0;
-      this._ecoCool = 27.0;
-      this._selectedPresencePersons = [];
-      this._displayName = "";
-      this._selectedCovers = new Set();
-      this._coversAutoEnabled = false;
-      this._coversDeployThreshold = 1.5;
-      this._coversMinPosition = 0;
-      this._coversOverrideMinutes = 60;
-      this._coverSchedules = [];
-      this._coverScheduleSelectorEntity = "";
-      this._coversNightClose = false;
-      this._coversNightPosition = 0;
-      this._coversSnapDeploy = false;
-      this._coversWindowHold = false;
-      this._coverOrientations = {};
-      this._coversNightCloseElevation = 0;
-      this._coversNightCloseOffsetMinutes = 0;
-      this._coversOutdoorMinTemp = 10;
-      this._coverMinPositions = {};
-      this._ignorePresence = false;
-      this._isOutdoor = false;
-      this._valveProtectionExclude = new Set();
-      this._climateControlEnabled = true;
-      this._showThermostat = true;
-      this._thermostatWritesSchedule = true;
-      this._awayHeat = null;
-      this._heatSourceOrchestration = false;
-      this._heatSourcePrimaryDelta = 1.5;
-      this._heatSourceOutdoorThreshold = 5.0;
-      this._heatSourceAcMinOutdoor = -15.0;
-    }
+    const fields = Object.fromEntries(
+      ROOM_FIELDS.map(([key, sync]) => [key, sync.read(this.config)]),
+    );
+    this._applyFields(fields);
+    this._stored = this.config ? fields : null;
+    this._storedArea = this.config?.area_id ?? this.area?.area_id ?? null;
+    this._unconfirmed = new Map();
     this._dirty = false;
+  }
 
-    // Unconfigured rooms open the device-edit dialog automatically.
-    if (this._devices.length === 0 && this._editing === null) {
-      this._editing = "devices";
+  /** Fields changed elsewhere since the last poll and not here are taken over (see ROOM_FIELDS). */
+  private _adoptFromConfig() {
+    const incoming = Object.fromEntries(
+      ROOM_FIELDS.map(([key, sync]) => [key, sync.read(this.config)]),
+    );
+    const stored: RoomFields = { ...(this._stored ?? {}) };
+    const local = this._localFields();
+    const adopt: RoomFields = {};
+    const now = Date.now();
+    for (const [key, value] of Object.entries(incoming)) {
+      const sent = this._unconfirmed.get(key);
+      if (sent) {
+        if (!sameValue(value, sent.value) && now - sent.at < UNCONFIRMED_MS) continue;
+        this._unconfirmed.delete(key);
+      }
+      if (!sameValue(value, stored[key]) && sameValue(local[key], stored[key])) adopt[key] = value;
+      stored[key] = value;
+    }
+    this._applyFields(adopt);
+    this._stored = stored;
+  }
+
+  private _applyFields(fields: RoomFields) {
+    const self = this as unknown as Record<string, unknown>;
+    for (const [key, sync] of ROOM_FIELDS) {
+      if (!(key in fields)) continue;
+      self[sync.prop] = sync.toState ? sync.toState(fields[key]) : fields[key];
     }
   }
 
-  private _openEdit = (section: EditableSection) => () => {
+  private _localFields(): RoomFields {
+    const self = this as unknown as Record<string, unknown>;
+    return Object.fromEntries(
+      ROOM_FIELDS.map(([key, sync]) => {
+        const state = self[sync.prop];
+        return [key, sync.toPayload ? sync.toPayload(state) : state];
+      }),
+    );
+  }
+
+  private _openEdit = (section: EditableSection) => (e?: Event) => {
+    e?.stopPropagation();
+    this._focusDevice = "";
     this._editing = section;
   };
 
+  private _onScheduleEditClick(e: CustomEvent<{ part?: ScheduleCardPart } | undefined>) {
+    e.stopPropagation();
+    this._focusDevice = "";
+    this._editing = e.detail?.part ?? "schedule";
+  }
+
+  private _onDevicesEditClick(e: CustomEvent<{ entityId?: string } | undefined>) {
+    e.stopPropagation();
+    this._focusDevice = e.detail?.entityId ?? "";
+    this._editing = "devices";
+  }
+
   private _closeEdit = () => {
     this._editing = null;
+    this._focusDevice = "";
   };
 
-  /** Expose effective override for hero-status via the override sub-component. */
-  private _getEffectiveOverride(): {
-    active: boolean;
-    type: import("../types").OverrideType | null;
-    heat: number | null;
-    cool: number | null;
-    until: number | null;
-  } {
-    const overrideEl = this.shadowRoot?.querySelector(
-      "rs-override-section",
-    ) as RsOverrideSection | null;
-    if (overrideEl) {
-      return overrideEl.getEffectiveOverride();
+  private _onOverrideState(e: CustomEvent<EffectiveOverride>) {
+    e.stopPropagation();
+    this._override = e.detail;
+  }
+
+  private _onOpenAnalytics() {
+    this.dispatchEvent(new CustomEvent("open-analytics", { bubbles: true, composed: true }));
+  }
+
+  private _onDeleteClick() {
+    this._deleteError = "";
+    this._confirmDelete = true;
+  }
+
+  private _onDeleteCancel = () => {
+    if (this._deleting) return;
+    this._confirmDelete = false;
+  };
+
+  private async _onDeleteConfirm() {
+    this._deleting = true;
+    this._deleteError = "";
+    try {
+      await this.hass.callWS({ type: "roommind/rooms/delete", area_id: this.area.area_id });
+      this._confirmDelete = false;
+      this.dispatchEvent(new CustomEvent("room-deleted", { bubbles: true, composed: true }));
+    } catch (err) {
+      const l = this.hass.language;
+      this._deleteError = errorText(err, localize("detail.delete_error", l), l);
+    } finally {
+      this._deleting = false;
     }
-    // Fallback before sub-component mounts
-    const live = this.config?.live;
-    if (live?.override_active && live.override_type) {
-      return {
-        active: true,
-        type: live.override_type,
-        heat: live.override_heat,
-        cool: live.override_cool,
-        until: live.override_until,
-      };
-    }
-    return { active: false, type: null, heat: null, cool: null, until: null };
   }
 
   render() {
     if (!this.area) return nothing;
+    const l = this.hass.language;
+    const outdoor = this._isOutdoor;
 
     return html`
-      <div class="detail-layout" @schedule-edit-request=${this._onScheduleEditRequest}>
-        <rs-hero-status
+      <div class="layout">
+        <div class="col left">
+          <rs-room-hero
+            .hass=${this.hass}
+            .area=${this.area}
+            .config=${this.config}
+            .isOutdoor=${outdoor}
+            .overrideInfo=${this._override}
+            .climateControlActive=${this.climateControlActive && this._climateControlEnabled}
+            .controlMode=${this.controlMode}
+            .outdoorTemp=${this.outdoorTemp}
+            .vacationActive=${this.vacationActive}
+            .vacationUntil=${this.vacationUntil}
+            .presenceAwayAction=${this.presenceAwayAction}
+            @display-name-changed=${this._onDisplayNameChanged}
+          >
+            ${
+              this.config && !outdoor
+                ? html`<rs-override-section
+                    slot="control"
+                    .hass=${this.hass}
+                    .config=${this.config}
+                    .climateMode=${this._climateMode}
+                    .comfortHeat=${this._comfortHeat}
+                    .comfortCool=${this._comfortCool}
+                    .ecoHeat=${this._ecoHeat}
+                    .ecoCool=${this._ecoCool}
+                    .language=${l}
+                    .disabled=${!(this.climateControlActive && this._climateControlEnabled)}
+                    @override-state=${this._onOverrideState}
+                  ></rs-override-section>`
+                : nothing
+            }
+          </rs-room-hero>
+          ${outdoor ? nothing : this._renderControlCard()}
+          ${outdoor || !this._showThermostat || !this.config ? nothing : this._renderThermostatCard()}
+        </div>
+        <div class="col right">
+          ${outdoor ? this._renderSensorsCard() : this._renderSectionCards()}
+          ${this._renderRoomCard()}
+          ${
+            this._error && this._editing === null
+              ? html`<div class="error" role="alert">${this._error}</div>`
+              : nothing
+          }
+        </div>
+      </div>
+      ${this._renderEditDialog()} ${this._renderDeleteDialog()}
+    `;
+  }
+
+  private _renderControlCard() {
+    const l = this.hass.language;
+    const ability = deviceAbilities(this._devices, this.hass);
+    const judged = this._devices.length > 0;
+    const autoDesc: TranslationKey =
+      !judged || (ability.heat && ability.cool)
+        ? "mode.auto_desc"
+        : ability.heat
+          ? "mode.auto_desc_heat"
+          : "mode.auto_desc_cool";
+    const modes: {
+      value: ClimateMode;
+      key: TranslationKey;
+      icon: string;
+      desc: TranslationKey;
+      fits: boolean;
+    }[] = [
+      { value: "auto", key: "mode.auto", icon: "mdi:autorenew", desc: autoDesc, fits: true },
+      {
+        value: "heat_only",
+        key: "mode.heat_only",
+        icon: "mdi:fire",
+        desc: ability.mixed ? "mode.heat_only_desc" : "mode.heat_only_desc_plain",
+        fits: modeFits("heat_only", this._devices, ability),
+      },
+      {
+        value: "cool_only",
+        key: "mode.cool_only",
+        icon: "mdi:snowflake",
+        desc: this._devices.some((d) => d.type === "trv")
+          ? "mode.cool_only_desc"
+          : "mode.cool_only_desc_plain",
+        fits: modeFits("cool_only", this._devices, ability),
+      },
+    ];
+    const current = modes.find((m) => m.value === this._climateMode) ?? modes[0];
+    // A stored mode the devices cannot do stays selected and says so; it is not rewritten
+    const offered = modes.filter((m) => m.fits || m.value === current.value);
+    const secondary = !this.climateControlActive
+      ? localize("card.control_off_global", l)
+      : localize(this._climateControlEnabled ? "detail.control.on" : "detail.control.off", l);
+    return html`<rs-list-card>
+      <rs-list-row
+        switch
+        icon="mdi:power"
+        .iconColor=${this._climateControlEnabled && this.climateControlActive ? "var(--primary-color)" : ""}
+        .heading=${localize("room.climate_control_toggle", l)}
+        .secondary=${secondary}
+        .checked=${this._climateControlEnabled}
+        @toggle-changed=${this._onClimateControlToggle}
+      ></rs-list-row>
+      <div class="mode">
+        <div class="mode-label">${localize("room.section.climate_mode", l)}</div>
+        <rs-segmented
+          .label=${localize("room.section.climate_mode", l)}
+          .options=${offered.map((m) => ({ value: m.value, label: localize(m.key, l), icon: m.icon }))}
+          .value=${this._climateMode}
+          @value-changed=${this._onModeChanged}
+        ></rs-segmented>
+        <div class="mode-desc">
+          ${localize(current.fits ? current.desc : "mode.unsupported", l)}
+        </div>
+      </div>
+    </rs-list-card>`;
+  }
+
+  private _renderSectionCards() {
+    const l = this.hass.language;
+    const live = this.config?.live;
+    const deviceCount = this._devices.length;
+    return html`
+      <rs-list-card
+        .heading=${localize("room.section.schedule", l)}
+        @edit-click=${this._onScheduleEditClick}
+      >
+        <rs-schedule-settings
+          .hass=${this.hass}
+          .rooms=${this.rooms}
+          .roomId=${this.area.area_id}
+          .schedules=${this._schedules}
+          .scheduleSelectorEntity=${this._scheduleSelectorEntity}
+          .activeScheduleIndex=${live?.active_schedule_index ?? -1}
+          .comfortHeat=${this._comfortHeat}
+          .comfortCool=${this._comfortCool}
+          .ecoHeat=${this._ecoHeat}
+          .ecoCool=${this._ecoCool}
+          .awayHeat=${this._awayHeat}
+          .awayCool=${this._awayCool}
+          .climateMode=${this._climateMode}
+          .scheduleTempWarnings=${live?.schedule_temp_warnings ?? []}
+          .preheatEnabled=${this._preheatEnabled}
+          .followDeviceSetpoint=${this._followDeviceSetpoint}
+          .overrideDurationMode=${this._overrideDurationMode}
+          .overrideDurationMinutes=${this._overrideDurationMinutes}
+          .priceShift=${this._priceShift}
+          .priceConfigured=${this.priceConfigured}
+          .preheatSides=${this._preheatSides()}
+          .scheduleOffAction=${this.scheduleOffAction}
+          .presenceAwayAction=${this.presenceAwayAction}
+          .presenceActive=${this._presenceActive()}
+          .occupancyEco=${this._occupancyEcoEnabled && this._selectedOccupancySensors.size > 0}
+          .editing=${false}
+          @preheat-changed=${this._onPreheatChanged}
+          @follow-device-setpoint-changed=${this._onFollowDeviceSetpointChanged}
+        ></rs-schedule-settings>
+        ${this._renderArrivalRow()}
+      </rs-list-card>
+
+      <rs-list-card
+        .heading=${localize("room.section.devices", l)}
+        .aside=${deviceCount ? localize(deviceCount === 1 ? "detail.devices.count_one" : "detail.devices.count", l, { count: deviceCount }) : ""}
+        @edit-click=${this._onDevicesEditClick}
+      >
+        <rs-device-section
           .hass=${this.hass}
           .area=${this.area}
-          .config=${this.config}
-          .isOutdoor=${this._isOutdoor}
-          .overrideInfo=${this._getEffectiveOverride()}
-          .climateControlActive=${this.climateControlActive && this._climateControlEnabled}
-          @display-name-changed=${this._onDisplayNameChanged}
-        ></rs-hero-status>
+          .editing=${false}
+          .devices=${this._devices}
+          .selectedTempSensor=${this._selectedTempSensor}
+          .valveProtectionExclude=${this._valveProtectionExclude}
+          .valveProtectionEnabled=${this.valveProtectionEnabled}
+          .coilDryEnabledGlobal=${this.coilDryEnabled}
+          .coilDryMinutesGlobal=${this.coilDryMinutes}
+          .coilDryModeGlobal=${this.coilDryMode}
+          .coilDryFanModeGlobal=${this.coilDryFanMode}
+        ></rs-device-section>
+      </rs-list-card>
 
-        <div class="detail-grid">
-          ${
-            !this._isOutdoor
-              ? html`
-                  <rs-toggle-card
-                    icon="mdi:power"
-                    .label=${localize("room.climate_control_toggle", this.hass.language)}
-                    .hint=${localize("room.climate_control_hint", this.hass.language)}
-                    .checked=${this._climateControlEnabled}
-                    @toggle-changed=${this._onClimateControlToggle}
-                  ></rs-toggle-card>
-                  ${
-                    this._showThermostat && this.config
-                      ? html`
-                          <rs-section-card
-                            icon="mdi:thermostat"
-                            .heading=${localize("room.section.thermostat", this.hass.language)}
-                          >
-                            <rs-info-icon slot="header-extras">
-                              ${localize("thermostat.info", this.hass.language)}
-                            </rs-info-icon>
-                            <rs-thermostat-card
-                              .hass=${this.hass}
-                              .areaId=${this.area.area_id}
-                              .setTemperature=${this._onThermostatSetTemperature}
-                            ></rs-thermostat-card>
-                            <rs-toggle-row
-                              .label=${localize("thermostat.writes_schedule", this.hass.language)}
-                              .hint=${localize("thermostat.writes_schedule_hint", this.hass.language)}
-                              .checked=${this._thermostatWritesSchedule}
-                              @toggle-changed=${this._onThermostatWritesScheduleToggle}
-                            ></rs-toggle-row>
-                          </rs-section-card>
-                        `
-                      : nothing
-                  }
+      ${this._renderSensorsCard()}
+      ${
+        this.presenceEnabled || this._selectedPresencePersons.length > 0 || this._ignorePresence
+          ? html`<rs-list-card
+              .heading=${localize("room.section.presence", l)}
+              .info=${localize("presence.persons_info", l)}
+              @edit-click=${this._openEdit("presence")}
+            >
+              <rs-presence-section
+                .hass=${this.hass}
+                .presenceEnabled=${this.presenceEnabled}
+                .presencePersons=${this.presencePersons}
+                .selectedPresencePersons=${this._selectedPresencePersons}
+                .ignorePresence=${this._ignorePresence}
+                .awayAction=${this.presenceAwayAction}
+                .editing=${false}
+                .language=${l}
+              ></rs-presence-section>
+            </rs-list-card>`
+          : nothing
+      }
 
-                  <rs-section-card
-                    icon="mdi:cog"
-                    .heading=${localize("room.section.climate_mode", this.hass.language)}
-                  >
-                    <rs-info-icon slot="header-extras">
-                      <b>${localize("mode.auto", this.hass.language)}</b> —
-                      ${localize("mode.auto_desc", this.hass.language)}<br />
-                      <b>${localize("mode.heat_only", this.hass.language)}</b> —
-                      ${localize("mode.heat_only_desc", this.hass.language)}<br />
-                      <b>${localize("mode.cool_only", this.hass.language)}</b> —
-                      ${localize("mode.cool_only_desc", this.hass.language)}
-                    </rs-info-icon>
-                    <rs-climate-mode-selector
-                      .climateMode=${this._climateMode}
-                      .language=${this.hass.language}
-                      @mode-changed=${this._onModeChanged}
-                    ></rs-climate-mode-selector>
-                  </rs-section-card>
-
-                  <rs-section-card
-                    icon="mdi:calendar"
-                    .heading=${localize("room.section.schedule", this.hass.language)}
-                    editable
-                    @edit-click=${this._openEdit("schedule")}
-                  >
-                    <rs-schedule-settings
-                      .hass=${this.hass}
-                      .schedules=${this._schedules}
-                      .scheduleSelectorEntity=${this._scheduleSelectorEntity}
-                      .activeScheduleIndex=${this.config?.live?.active_schedule_index ?? -1}
-                      .comfortHeat=${this._comfortHeat}
-                      .comfortCool=${this._comfortCool}
-                      .ecoHeat=${this._ecoHeat}
-                      .ecoCool=${this._ecoCool}
-                      .climateMode=${this._climateMode}
-                      .scheduleTempWarnings=${this.config?.live?.schedule_temp_warnings ?? []}
-                      .preheatEnabled=${this._preheatEnabled}
-                      .followDeviceSetpoint=${this._followDeviceSetpoint}
-                      .showPreheat=${this._showPreheat()}
-                      .editing=${false}
-                      .hideHeatTemps=${true}
-                      @schedules-changed=${this._onSchedulesChanged}
-                      @schedule-selector-changed=${this._onScheduleSelectorChanged}
-                      @comfort-heat-changed=${this._onComfortHeatChanged}
-                      @comfort-cool-changed=${this._onComfortCoolChanged}
-                      @eco-heat-changed=${this._onEcoHeatChanged}
-                      @eco-cool-changed=${this._onEcoCoolChanged}
-                    ></rs-schedule-settings>
-                    <rs-quick-temps
-                      .hass=${this.hass}
-                      .climateMode=${this._climateMode}
-                      .comfortHeat=${this._comfortHeat}
-                      .ecoHeat=${this._ecoHeat}
-                      .awayHeat=${this._awayHeat}
-                      .scheduleEntity=${this._activeScheduleEntity()}
-                      .presenceEnabled=${this.presenceEnabled && !this._ignorePresence}
-                      .predictedArrival=${this.config?.live?.predicted_arrival ?? null}
-                      .preheatActive=${this.config?.live?.presence_preheat_active ?? false}
-                      .arrivalSource=${this.config?.live?.arrival_source ?? null}
-                      .onTrip=${this.config?.live?.presence_trip ?? false}
-                      .presenceAway=${this.config?.live?.presence_away ?? false}
-                      .overrideActive=${this.config?.live?.override_active ?? false}
-                      @quick-temp-changed=${this._onQuickTempChanged}
-                    ></rs-quick-temps>
-                    ${
-                      this.config
-                        ? html`
-                            <rs-override-section
-                              .hass=${this.hass}
-                              .config=${this.config}
-                              .climateMode=${this._climateMode}
-                              .comfortHeat=${this._comfortHeat}
-                              .comfortCool=${this._comfortCool}
-                              .ecoHeat=${this._ecoHeat}
-                              .ecoCool=${this._ecoCool}
-                              .language=${this.hass.language}
-                            ></rs-override-section>
-                          `
-                        : nothing
-                    }
-                  </rs-section-card>
-                `
-              : nothing
-          }
-          ${
-            !this._isOutdoor
-              ? html`
-                  <rs-section-card
-                    icon="mdi:power-plug"
-                    .heading=${localize("room.section.devices", this.hass.language)}
-                    editable
-                    @edit-click=${this._openEdit("devices")}
-                  >
-                    <rs-device-section
-                      .hass=${this.hass}
-                      .area=${this.area}
-                      .editing=${false}
-                      .devices=${this._devices}
-                      .selectedTempSensor=${this._selectedTempSensor}
-                      .valveProtectionExclude=${this._valveProtectionExclude}
-                      .valveProtectionEnabled=${this.valveProtectionEnabled}
-                      .coilDryEnabledGlobal=${this.coilDryEnabled}
-                      .coilDryMinutesGlobal=${this.coilDryMinutes}
-                      .coilDryModeGlobal=${this.coilDryMode}
-                      .coilDryFanModeGlobal=${this.coilDryFanMode}
-                      @device-changed=${this._onDeviceChanged}
-                      @valve-protection-exclude-toggle=${this._onValveProtectionExcludeToggle}
-                    ></rs-device-section>
-                  </rs-section-card>
-
-                  <rs-section-card
-                    icon="mdi:thermometer"
-                    .heading=${localize("room.section.sensors", this.hass.language)}
-                    editable
-                    @edit-click=${this._openEdit("sensors")}
-                  >
-                    <rs-sensor-section
-                      .hass=${this.hass}
-                      .area=${this.area}
-                      .editing=${false}
-                      .temperatureSensor=${this._selectedTempSensor}
-                      .humiditySensor=${this._selectedHumiditySensor}
-                      .occupancySensors=${this._selectedOccupancySensors}
-                      .occupancyEcoEnabled=${this._occupancyEcoEnabled}
-                      .occupancyEcoDelay=${this._occupancyEcoDelay}
-                      .windowSensors=${this._selectedWindowSensors}
-                      .windowOpenDelay=${this._windowOpenDelay}
-                      .windowCloseDelay=${this._windowCloseDelay}
-                      .heatingSystemType=${resolveHeatingSystemType(this._devices)}
-                      .language=${this.hass.language}
-                      @sensor-changed=${this._onSensorChanged}
-                    ></rs-sensor-section>
-                  </rs-section-card>
-
-                  ${
-                    this.presenceEnabled &&
-                    (this.presencePersons.length > 0 || this._selectedPresencePersons.length > 0)
-                      ? html`<rs-section-card
-                          icon="mdi:home-account"
-                          .heading=${localize("room.section.presence", this.hass.language)}
-                          editable
-                          @edit-click=${this._openEdit("presence")}
-                        >
-                          <rs-info-icon
-                            slot="header-extras"
-                            .text=${localize("presence.ignore_hint", this.hass.language)}
-                          ></rs-info-icon>
-                          <rs-presence-section
-                            .hass=${this.hass}
-                            .presenceEnabled=${this.presenceEnabled}
-                            .presencePersons=${this.presencePersons}
-                            .selectedPresencePersons=${this._selectedPresencePersons}
-                            .ignorePresence=${this._ignorePresence}
-                            .editing=${false}
-                            .language=${this.hass.language}
-                            @presence-persons-changed=${this._onPresencePersonsChanged}
-                            @ignore-presence-changed=${this._onIgnorePresenceChanged}
-                          ></rs-presence-section>
-                        </rs-section-card>`
-                      : nothing
-                  }
-                `
-              : nothing
-          }
-          ${
-            !this._isOutdoor
-              ? html`<rs-section-card
-                  icon="mdi:blinds-horizontal"
-                  .heading=${localize("room.section.covers", this.hass.language)}
-                  .badge=${localize("badge.beta", this.hass.language)}
-                  .badgeHint=${localize("badge.beta_hint", this.hass.language)}
-                  editable
-                  @edit-click=${this._openEdit("covers")}
-                >
-                  <rs-covers-section
-                    .hass=${this.hass}
-                    .area=${this.area}
-                    .editing=${false}
-                    .selectedCovers=${this._selectedCovers}
-                    .autoEnabled=${this._coversAutoEnabled}
-                    .deployThreshold=${this._coversDeployThreshold}
-                    .minPosition=${this._coversMinPosition}
-                    .overrideMinutes=${this._coversOverrideMinutes}
-                    .coverSchedules=${this._coverSchedules}
-                    .coverScheduleSelectorEntity=${this._coverScheduleSelectorEntity}
-                    .activeCoverScheduleIndex=${this.config?.live?.active_cover_schedule_index ?? -1}
-                    .nightClose=${this._coversNightClose}
-                    .nightPosition=${this._coversNightPosition}
-                    .snapDeploy=${this._coversSnapDeploy}
-                    .forcedReason=${this.config?.live?.cover_forced_reason ?? ""}
-                    .coverReason=${this.config?.live?.cover_reason ?? ""}
-                    .windowHold=${this._coversWindowHold}
-                    .hasWindowSensors=${this._selectedWindowSensors.size > 0}
-                    .autoPaused=${
-                      this._optimisticCoverResume
-                        ? false
-                        : (this.config?.live?.cover_auto_paused ?? false)
-                    }
-                    .overrideUntil=${this.config?.live?.cover_override_until ?? null}
-                    .coverOrientations=${this._coverOrientations}
-                    .nightCloseElevation=${this._coversNightCloseElevation}
-                    .nightCloseOffsetMinutes=${this._coversNightCloseOffsetMinutes}
-                    .outdoorMinTemp=${this._coversOutdoorMinTemp}
-                    .coverMinPositions=${this._coverMinPositions}
-                    @covers-toggle=${this._onCoversToggle}
-                    @setting-changed=${this._onCoverSettingChanged}
-                    @cover-resume-auto=${this._onCoverResumeAuto}
-                  ></rs-covers-section>
-                </rs-section-card>`
-              : nothing
-          }
-          ${
-            !this._isOutdoor &&
-            this._selectedTempSensor &&
-            this._devices.some((d) => d.type === "trv") &&
-            this._devices.some((d) => d.type === "ac")
-              ? html`<rs-section-card
-                  icon="mdi:swap-horizontal"
-                  .heading=${localize("room.section.heat_source", this.hass.language)}
-                  editable
-                  @edit-click=${this._openEdit("heatSource")}
-                >
-                  <rs-heat-source-section
-                    .hass=${this.hass}
-                    .editing=${false}
-                    .enabled=${this._heatSourceOrchestration}
-                    .primaryDelta=${this._heatSourcePrimaryDelta}
-                    .outdoorThreshold=${this._heatSourceOutdoorThreshold}
-                    .acMinOutdoor=${this._heatSourceAcMinOutdoor}
-                    @setting-changed=${this._onHeatSourceSettingChanged}
-                  ></rs-heat-source-section>
-                </rs-section-card>`
-              : nothing
-          }
-          ${
-            !this._isOutdoor
-              ? html`<rs-toggle-card
-                  icon="mdi:thermostat"
-                  .label=${localize("room.thermostat_toggle", this.hass.language)}
-                  .hint=${localize("room.thermostat_hint", this.hass.language)}
-                  .checked=${this._showThermostat}
-                  @toggle-changed=${this._onShowThermostatToggle}
-                ></rs-toggle-card>`
-              : nothing
-          }
-
-          <rs-toggle-card
-            icon="mdi:tree"
-            .label=${localize("room.outdoor_toggle", this.hass.language)}
-            .hint=${localize("room.outdoor_hint", this.hass.language)}
-            .checked=${this._isOutdoor}
-            @toggle-changed=${this._onOutdoorToggle}
-          ></rs-toggle-card>
-        </div>
-        ${this._error ? html`<div class="error">${this._error}</div>` : nothing}
-        ${this._renderEditDialog()}
-        <rs-schedule-editor
+      <rs-list-card
+        .heading=${localize("room.section.covers", l)}
+        @edit-click=${this._openEdit("covers")}
+      >
+        <rs-covers-section
           .hass=${this.hass}
-          .open=${this._scheduleEditorEntity !== null}
-          .entityId=${this._scheduleEditorEntity ?? ""}
-          .climateMode=${this._climateMode}
-          .defaultName=${this._displayName || this.area.name}
-          .nightTemp=${this._climateMode === "cool_only" ? this._ecoCool : this._ecoHeat}
-          @schedule-editor-closed=${this._onScheduleEditorClosed}
-          @schedule-saved=${this._onScheduleSaved}
-        ></rs-schedule-editor>
-      </div>
+          .area=${this.area}
+          .editing=${false}
+          .selectedCovers=${this._selectedCovers}
+          .autoEnabled=${this._coversAutoEnabled}
+          .forcedReason=${live?.cover_forced_reason ?? ""}
+          .coverReason=${live?.cover_reason ?? ""}
+          .autoPaused=${this._optimisticCoverResume ? false : (live?.cover_auto_paused ?? false)}
+          .overrideUntil=${live?.cover_override_until ?? null}
+          .coverOrientations=${this._coverOrientations}
+          .coverMinPositions=${this._coverMinPositions}
+          @cover-resume-auto=${this._onCoverResumeAuto}
+        ></rs-covers-section>
+      </rs-list-card>
+
+      ${
+        this._selectedTempSensor &&
+        this._climateMode !== "cool_only" &&
+        this._devices.some((d) => d.type === "trv") &&
+        this._devices.some((d) => d.type === "ac")
+          ? html`<rs-list-card
+              .heading=${localize("room.section.heat_source", l)}
+              @edit-click=${this._openEdit("heatSource")}
+            >
+              <rs-heat-source-section
+                .hass=${this.hass}
+                .editing=${false}
+                .enabled=${this._heatSourceOrchestration}
+                .primaryDelta=${this._heatSourcePrimaryDelta}
+                .outdoorThreshold=${this._heatSourceOutdoorThreshold}
+                .acMinOutdoor=${this._heatSourceAcMinOutdoor}
+                .priceAware=${this._heatSourcePriceAware}
+                .priceConfigured=${this.priceConfigured}
+                .outdoorTemp=${this.outdoorTemp}
+                .climateMode=${this._climateMode}
+              ></rs-heat-source-section>
+            </rs-list-card>`
+          : nothing
+      }
     `;
+  }
+
+  private _renderSensorsCard() {
+    const l = this.hass.language;
+    return html`<rs-list-card
+      .heading=${localize("room.section.sensors", l)}
+      @edit-click=${this._openEdit("sensors")}
+    >
+      <rs-sensor-section
+        .hass=${this.hass}
+        .area=${this.area}
+        .editing=${false}
+        .outdoor=${this._isOutdoor}
+        .temperatureSensor=${this._selectedTempSensor}
+        .humiditySensor=${this._selectedHumiditySensor}
+        .occupancySensors=${this._selectedOccupancySensors}
+        .occupancyEcoEnabled=${this._occupancyEcoEnabled}
+        .occupancyEcoDelay=${this._occupancyEcoDelay}
+        .co2Sensor=${this._co2Sensor}
+        .co2Threshold=${this._co2Threshold}
+        .vocSensor=${this._vocSensor}
+        .vocThreshold=${this._vocThreshold}
+        .ventilationEntity=${this._ventilationEntity}
+        .humidityMax=${this._humidityMax}
+        .humidityMin=${this._humidityMin}
+        .dehumidifierEntity=${this._dehumidifierEntity}
+        .humidifierEntity=${this._humidifierEntity}
+        .solarSensor=${this._solarSensor}
+        .roomFanEntity=${this._roomFanEntity}
+        .roomFanMode=${this._roomFanMode}
+        .roomFanChoice=${this._roomFanChoice()}
+        .acDryEnabled=${this._acDryEnabled}
+        .acDryChoice=${this._acDryChoice()}
+        .moldDetectionEnabled=${this.moldDetectionEnabled}
+        .moldPreventionEnabled=${this.moldPreventionEnabled}
+        .moldPreventionIntensityGlobal=${this.moldPreventionIntensityGlobal}
+        .moldEnabled=${this._moldEnabled}
+        .moldPreventionIntensity=${this._moldPreventionIntensity}
+        .live=${this.config?.live}
+        .windowSensors=${this._selectedWindowSensors}
+        .windowOpenDelay=${this._windowOpenDelay}
+        .windowCloseDelay=${this._windowCloseDelay}
+        .heatingSystemType=${resolveHeatingSystemType(this._devices)}
+        .language=${l}
+      ></rs-sensor-section>
+    </rs-list-card>`;
+  }
+
+  /** Outdoor flag, analytics and removal: there for every room, outdoor ones included. */
+  /** Learned or location-based arrival while everyone is away, or a detected trip. */
+  private _renderArrivalRow() {
+    const live = this.config?.live;
+    if (!live) return nothing;
+    const l = this.hass.language;
+    if (live.presence_trip) {
+      return html`<rs-list-row
+        icon="mdi:airplane"
+        .heading=${localize("quick.trip", l)}
+      ></rs-list-row>`;
+    }
+    if (live.predicted_arrival == null) return nothing;
+    const time = new Date(live.predicted_arrival * 1000).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return html`<rs-list-row
+      icon=${live.arrival_source === "location" ? "mdi:map-marker-radius" : "mdi:home-clock-outline"}
+      .iconColor=${live.presence_preheat_active ? "var(--state-climate-heat-color, #ff8100)" : ""}
+      .heading=${localize(
+        live.presence_preheat_active ? "quick.arrival_heating" : "quick.arrival",
+        l,
+        {
+          time,
+        },
+      )}
+      .secondary=${live.arrival_source === "location" ? localize("quick.arrival_by_location", l) : ""}
+    ></rs-list-row>`;
+  }
+
+  /** The room as a thermostat dial; turning it can change the active schedule instead of overriding. */
+  private _renderThermostatCard() {
+    const l = this.hass.language;
+    return html`<rs-list-card .heading=${localize("room.section.thermostat", l)}>
+      <rs-thermostat-card
+        .hass=${this.hass}
+        .areaId=${this.area.area_id}
+        .setTemperature=${this._onThermostatSetTemperature}
+      ></rs-thermostat-card>
+      <rs-list-row
+        switch
+        icon="mdi:calendar-sync"
+        .heading=${localize("thermostat.writes_schedule", l)}
+        .secondary=${localize("thermostat.writes_schedule_hint", l)}
+        .checked=${this._thermostatWritesSchedule}
+        @toggle-changed=${(e: CustomEvent<boolean>) => {
+          this._thermostatWritesSchedule = e.detail;
+          this._autoSave();
+        }}
+      ></rs-list-row>
+    </rs-list-card>`;
+  }
+
+  /** The schedule in force: the backend's active index, else the first one. */
+  private _activeScheduleEntity(): string {
+    const idx = this.config?.live?.active_schedule_index ?? -1;
+    return this._schedules[idx >= 0 ? idx : 0]?.entity_id ?? "";
+  }
+
+  /**
+   * A target change on the room thermostat becomes the new day temperature of
+   * the active schedule (all blocks, all week) while a block is running, or the
+   * eco temperature outside the blocks. Falls back to the normal temporary
+   * override when there is no schedule that can be changed.
+   */
+  private _onThermostatSetTemperature = async (data: Record<string, unknown>): Promise<boolean> => {
+    if (!this._thermostatWritesSchedule || this._schedules.length === 0) return false;
+    const temps = targetsFromServiceData(data, this._climateMode);
+    if (!temps) return false;
+    const scheduleId = this._activeScheduleEntity();
+    const st = scheduleId ? this.hass.states[scheduleId] : undefined;
+    if (!scheduleId || !st) return false;
+
+    if (st.state === "on") {
+      if (!(await writeDayTemperature(this.hass, scheduleId, this._climateMode, temps))) {
+        return false;
+      }
+    } else {
+      const night = this._climateMode === "cool_only" ? temps.cool : temps.heat;
+      if (night === undefined) return false;
+      const c = Math.round(toCelsius(night, this.hass) * 10) / 10;
+      if (this._climateMode === "cool_only") {
+        this._ecoCool = c;
+      } else {
+        this._ecoHeat = c;
+        if (this._ecoCool < c) this._ecoCool = c;
+      }
+      this._autoSave();
+      if (this._saveDebounce) {
+        clearTimeout(this._saveDebounce);
+        this._saveDebounce = undefined;
+        await this._doSave();
+      }
+    }
+    const climateEntity = data.entity_id as string;
+    // An override would hide the new schedule temperature; return to the schedule and refresh.
+    if (this.config?.live?.override_active) {
+      await this.hass.callService("climate", "set_preset_mode", {
+        entity_id: climateEntity,
+        preset_mode: "none",
+      });
+    } else {
+      await this.hass.callService("homeassistant", "update_entity", { entity_id: climateEntity });
+    }
+    return true;
+  };
+
+  private _renderRoomCard() {
+    const l = this.hass.language;
+    return html`<rs-list-card>
+      ${
+        this._isOutdoor
+          ? nothing
+          : html`<rs-list-row
+              switch
+              icon="mdi:thermostat"
+              .heading=${localize("room.thermostat_toggle", l)}
+              .secondary=${localize("room.thermostat_hint", l)}
+              .checked=${this._showThermostat}
+              @toggle-changed=${(e: CustomEvent<boolean>) => {
+                this._showThermostat = e.detail;
+                this._autoSave();
+              }}
+            ></rs-list-row>`
+      }
+      <rs-list-row
+        switch
+        icon="mdi:tree"
+        .heading=${localize("room.outdoor_toggle", l)}
+        .secondary=${localize("room.outdoor_hint", l)}
+        .checked=${this._isOutdoor}
+        @toggle-changed=${this._onOutdoorToggle}
+      ></rs-list-row>
+      ${
+        this.config
+          ? html`<rs-list-row
+                clickable
+                chevron
+                icon="mdi:chart-line"
+                .heading=${localize("detail.analytics", l)}
+                .secondary=${localize(
+                  this._isOutdoor ? "detail.analytics_sub_outdoor" : "detail.analytics_sub",
+                  l,
+                )}
+                @row-click=${this._onOpenAnalytics}
+              ></rs-list-row>
+              <rs-list-row
+                clickable
+                variant="danger"
+                icon="mdi:delete-outline"
+                .heading=${localize("detail.delete", l)}
+                .secondary=${localize("detail.delete_sub", l)}
+                @row-click=${this._onDeleteClick}
+              ></rs-list-row>`
+          : nothing
+      }
+    </rs-list-card>`;
+  }
+
+  private _renderDeleteDialog() {
+    if (!this._confirmDelete) return nothing;
+    const l = this.hass.language;
+    const name = this.config?.display_name || this.area.name;
+    return html`<rs-confirm-dialog
+      open
+      icon="mdi:delete-outline"
+      .heading=${localize("detail.delete_title", l)}
+      .message=${localize("detail.delete_body", l, { name })}
+      .confirmLabel=${localize("detail.delete_confirm", l)}
+      .busy=${this._deleting}
+      .error=${this._deleteError}
+      @cancel=${this._onDeleteCancel}
+      @confirm=${this._onDeleteConfirm}
+    ></rs-confirm-dialog>`;
   }
 
   private _renderEditDialog() {
@@ -766,60 +1062,13 @@ export class RsRoomDetail extends LitElement {
       case "schedule":
         return html`<rs-edit-dialog
           open
-          icon="mdi:calendar"
-          .heading=${localize("room.section.schedule", lang)}
+          icon="mdi:calendar-clock"
+          .heading=${localize("detail.schedule.dialog_schedule", lang)}
           hasInfo
+          .error=${this._error}
           @rs-dialog-closed=${this._closeEdit}
         >
-          <div slot="info">
-            <p><strong>${localize("schedule.help_temps_title", lang)}</strong></p>
-            <p>${localize("schedule.help_temps", lang)}</p>
-            <ol style="margin: 4px 0 0 0; padding-left: 20px; line-height: 1.8">
-              <li>${unsafeHTML(localize("schedule.help_temps_1", lang))}</li>
-              <li>${unsafeHTML(localize("schedule.help_temps_2", lang))}</li>
-              <li>${unsafeHTML(localize("schedule.help_temps_3", lang))}</li>
-              <li>${unsafeHTML(localize("schedule.help_temps_4", lang))}</li>
-            </ol>
-            <p style="margin-top: 12px">
-              <strong>${localize("schedule.help_block_title", lang)}</strong>
-            </p>
-            <p>${unsafeHTML(localize("schedule.help_block", lang))}</p>
-            <div class="yaml-block">
-              ${unsafeHTML(
-                '<span class="yaml-key">schedule</span>:\n' +
-                  '  <span class="yaml-key">living_room_heating</span>:\n' +
-                  '    <span class="yaml-key">name</span>: <span class="yaml-value">Living Room Heating</span>\n' +
-                  '    <span class="yaml-key">monday</span>:\n' +
-                  '      - <span class="yaml-key">from</span>: <span class="yaml-value">"06:00:00"</span>\n' +
-                  '        <span class="yaml-key">to</span>: <span class="yaml-value">"08:00:00"</span>\n' +
-                  '        <span class="yaml-key">data</span>:\n' +
-                  '          <span class="yaml-key">temperature</span>: <span class="yaml-value">23</span>\n' +
-                  '      - <span class="yaml-key">from</span>: <span class="yaml-value">"17:00:00"</span>\n' +
-                  '        <span class="yaml-key">to</span>: <span class="yaml-value">"22:00:00"</span>\n' +
-                  '        <span class="yaml-key">data</span>:\n' +
-                  '          <span class="yaml-key">temperature</span>: <span class="yaml-value">21.5</span>',
-              )}
-            </div>
-            <p style="margin-top: 8px">${unsafeHTML(localize("schedule.help_block_note", lang))}</p>
-            <p style="margin-top: 12px">
-              <strong>${localize("schedule.help_split_title", lang)}</strong>
-            </p>
-            <p>${unsafeHTML(localize("schedule.help_split", lang))}</p>
-            <div class="yaml-block">
-              ${unsafeHTML(
-                '- <span class="yaml-key">from</span>: <span class="yaml-value">"06:00:00"</span>\n' +
-                  '  <span class="yaml-key">to</span>: <span class="yaml-value">"08:00:00"</span>\n' +
-                  '  <span class="yaml-key">data</span>:\n' +
-                  '    <span class="yaml-key">heat_temperature</span>: <span class="yaml-value">21</span>\n' +
-                  '    <span class="yaml-key">cool_temperature</span>: <span class="yaml-value">24</span>',
-              )}
-            </div>
-            <p style="margin-top: 8px">${unsafeHTML(localize("schedule.help_split_note", lang))}</p>
-            <p style="margin-top: 12px">
-              <strong>${localize("schedule.help_multi_title", lang)}</strong>
-            </p>
-            <p>${unsafeHTML(localize("schedule.help_multi", lang))}</p>
-          </div>
+          ${scheduleHelp(lang)}
           <rs-schedule-settings
             .hass=${this.hass}
             .schedules=${this._schedules}
@@ -831,19 +1080,117 @@ export class RsRoomDetail extends LitElement {
             .ecoCool=${this._ecoCool}
             .climateMode=${this._climateMode}
             .scheduleTempWarnings=${this.config?.live?.schedule_temp_warnings ?? []}
-            .preheatEnabled=${this._preheatEnabled}
-            .followDeviceSetpoint=${this._followDeviceSetpoint}
-            .showPreheat=${this._showPreheat()}
             .editing=${true}
+            .roomName=${this._displayName || this.area.name}
+            .rooms=${this.rooms}
+            .roomId=${this.area.area_id}
             @schedules-changed=${this._onSchedulesChanged}
             @schedule-selector-changed=${this._onScheduleSelectorChanged}
+            @open-schedule-editor=${this._onOpenScheduleEditor}
+          ></rs-schedule-settings>
+        </rs-edit-dialog>`;
+      case "temperatures":
+        return html`<rs-edit-dialog
+          open
+          icon="mdi:thermometer"
+          .heading=${localize(
+            this.presenceAwayAction === "away"
+              ? "detail.schedule.dialog_temps_away"
+              : "detail.schedule.dialog_temps",
+            lang,
+          )}
+          hasInfo
+          .error=${this._error}
+          @rs-dialog-closed=${this._closeEdit}
+        >
+          ${temperaturesHelp(lang)}
+          <rs-target-temps
+            .hass=${this.hass}
+            .comfortHeat=${this._comfortHeat}
+            .comfortCool=${this._comfortCool}
+            .ecoHeat=${this._ecoHeat}
+            .ecoCool=${this._ecoCool}
+            .showAway=${this.presenceAwayAction === "away"}
+            .awayHeat=${this._awayHeat}
+            .awayCool=${this._awayCool}
+            .climateMode=${this._climateMode}
+            @away-heat-changed=${this._onAwayHeatChanged}
+            @away-cool-changed=${this._onAwayCoolChanged}
             @comfort-heat-changed=${this._onComfortHeatChanged}
             @comfort-cool-changed=${this._onComfortCoolChanged}
             @eco-heat-changed=${this._onEcoHeatChanged}
             @eco-cool-changed=${this._onEcoCoolChanged}
-            @preheat-changed=${this._onPreheatChanged}
-            @follow-device-setpoint-changed=${this._onFollowDeviceSetpointChanged}
-          ></rs-schedule-settings>
+          ></rs-target-temps>
+        </rs-edit-dialog>`;
+      case "price":
+        return html`<rs-edit-dialog
+          open
+          icon="mdi:cash-clock"
+          .heading=${localize("schedule.price_shift_label", lang)}
+          hasInfo
+          .error=${this._error}
+          @rs-dialog-closed=${this._closeEdit}
+        >
+          ${priceHelp(lang)}
+          <rs-price-shift
+            .hass=${this.hass}
+            .priceShift=${this._priceShift}
+            .climateMode=${this._climateMode}
+            .priceLevel=${this.config?.live?.price_level ?? null}
+            .shiftHeat=${this.config?.live?.price_shift_heat ?? 0}
+            .shiftCool=${this.config?.live?.price_shift_cool ?? 0}
+            @price-shift-changed=${this._onPriceShiftChanged}
+          ></rs-price-shift>
+        </rs-edit-dialog>`;
+      case "manual":
+        return html`<rs-edit-dialog
+          open
+          icon="mdi:hand-back-right-outline"
+          .heading=${localize("schedule.manual_title", lang)}
+          .error=${this._error}
+          @rs-dialog-closed=${this._closeEdit}
+        >
+          <rs-field
+            .label=${localize("schedule.manual_duration_label", lang)}
+            .hint=${
+              this._overrideDurationMode === "schedule" && this._schedules.length === 0
+                ? `${localize("schedule.manual_hint", lang)} ${localize("schedule.manual_no_schedule", lang)}`
+                : localize("schedule.manual_hint", lang)
+            }
+          >
+            <rs-segmented
+              wrap
+              .label=${localize("schedule.manual_duration_label", lang)}
+              .options=${(["schedule", "minutes", "permanent"] as const).map((v) => ({
+                value: v,
+                label: localize(`schedule.manual_duration_${v}`, lang),
+              }))}
+              .value=${this._overrideDurationMode}
+              @value-changed=${(e: CustomEvent<{ value: string }>) => {
+                const v = e.detail.value as OverrideDurationMode;
+                if (!v || v === this._overrideDurationMode) return;
+                this._overrideDurationMode = v;
+                this._autoSave();
+              }}
+            ></rs-segmented>
+          </rs-field>
+          ${
+            this._overrideDurationMode === "minutes"
+              ? html`<rs-number-field
+                  style="margin-top: 16px"
+                  .label=${localize("schedule.manual_minutes_label", lang)}
+                  suffix="min"
+                  .min=${5}
+                  .max=${1440}
+                  .step=${5}
+                  .value=${this._overrideDurationMinutes}
+                  @value-changed=${(e: CustomEvent<{ value: number }>) => {
+                    this._overrideDurationMinutes = e.detail.value;
+                    this._autoSave();
+                  }}
+                ></rs-number-field>`
+              : nothing
+          }
         </rs-edit-dialog>`;
       case "devices":
         return html`<rs-edit-dialog
@@ -851,29 +1198,15 @@ export class RsRoomDetail extends LitElement {
           icon="mdi:power-plug"
           .heading=${localize("room.section.devices", lang)}
           hasInfo
+          .error=${this._error}
           @rs-dialog-closed=${this._closeEdit}
         >
-          <div slot="info">
-            <b>${localize("devices.info.types_title", lang)}</b><br />
-            ${localize("devices.info.types_body", lang)}
-            <br /><br />
-            <b>${localize("devices.info.control_title", lang)}</b><br />
-            ${localize("devices.info.control_body", lang)}
-            <br /><br />
-            <b>${localize("devices.info.modes_title", lang)}</b><br />
-            ${localize("devices.info.modes_body", lang)}
-            <br /><br />
-            <b>${localize("devices.info.heat_source_title", lang)}</b><br />
-            ${localize("devices.info.heat_source_body", lang)}
-            <br />
-            <a class="helper-link" href=${CONTROL_DOCS_URL} target="_blank" rel="noreferrer">
-              ${localize("common.learn_more", lang)}
-            </a>
-          </div>
+          ${devicesHelp(lang)}
           <rs-device-section
             .hass=${this.hass}
             .area=${this.area}
             .editing=${true}
+            .focusEntity=${this._focusDevice}
             .devices=${this._devices}
             .selectedTempSensor=${this._selectedTempSensor}
             .valveProtectionExclude=${this._valveProtectionExclude}
@@ -891,17 +1224,42 @@ export class RsRoomDetail extends LitElement {
           open
           icon="mdi:thermometer"
           .heading=${localize("room.section.sensors", lang)}
+          hasInfo
+          .error=${this._error}
           @rs-dialog-closed=${this._closeEdit}
         >
+          ${sensorsHelp(lang)}
           <rs-sensor-section
             .hass=${this.hass}
             .area=${this.area}
             .editing=${true}
+            .outdoor=${this._isOutdoor}
             .temperatureSensor=${this._selectedTempSensor}
             .humiditySensor=${this._selectedHumiditySensor}
             .occupancySensors=${this._selectedOccupancySensors}
             .occupancyEcoEnabled=${this._occupancyEcoEnabled}
             .occupancyEcoDelay=${this._occupancyEcoDelay}
+            .co2Sensor=${this._co2Sensor}
+            .co2Threshold=${this._co2Threshold}
+            .vocSensor=${this._vocSensor}
+            .vocThreshold=${this._vocThreshold}
+            .ventilationEntity=${this._ventilationEntity}
+            .humidityMax=${this._humidityMax}
+            .humidityMin=${this._humidityMin}
+            .dehumidifierEntity=${this._dehumidifierEntity}
+            .humidifierEntity=${this._humidifierEntity}
+            .solarSensor=${this._solarSensor}
+            .roomFanEntity=${this._roomFanEntity}
+            .roomFanMode=${this._roomFanMode}
+            .roomFanChoice=${this._roomFanChoice()}
+            .acDryEnabled=${this._acDryEnabled}
+            .acDryChoice=${this._acDryChoice()}
+            .moldDetectionEnabled=${this.moldDetectionEnabled}
+            .moldPreventionEnabled=${this.moldPreventionEnabled}
+            .moldPreventionIntensityGlobal=${this.moldPreventionIntensityGlobal}
+            .moldEnabled=${this._moldEnabled}
+            .moldPreventionIntensity=${this._moldPreventionIntensity}
+            .live=${this.config?.live}
             .windowSensors=${this._selectedWindowSensors}
             .windowOpenDelay=${this._windowOpenDelay}
             .windowCloseDelay=${this._windowCloseDelay}
@@ -916,21 +1274,17 @@ export class RsRoomDetail extends LitElement {
           icon="mdi:home-account"
           .heading=${localize("room.section.presence", lang)}
           hasInfo
+          .error=${this._error}
           @rs-dialog-closed=${this._closeEdit}
         >
-          <div slot="info">
-            <b>${localize("presence.room_help_header", lang)}</b><br />
-            ${localize("presence.room_help_body", lang)}
-            <br /><br />
-            <b>${localize("presence.help_ignore_title", lang)}</b><br />
-            ${localize("presence.help_ignore_body", lang)}
-          </div>
+          ${presenceHelp(lang)}
           <rs-presence-section
             .hass=${this.hass}
             .presenceEnabled=${this.presenceEnabled}
             .presencePersons=${this.presencePersons}
             .selectedPresencePersons=${this._selectedPresencePersons}
             .ignorePresence=${this._ignorePresence}
+            .awayAction=${this.presenceAwayAction}
             .editing=${true}
             .language=${this.hass.language}
             @presence-persons-changed=${this._onPresencePersonsChanged}
@@ -943,42 +1297,13 @@ export class RsRoomDetail extends LitElement {
           icon="mdi:blinds-horizontal"
           .heading=${localize("room.section.covers", lang)}
           hasInfo
+          .error=${this._error}
           @rs-dialog-closed=${this._closeEdit}
         >
-          <div slot="info">
-            <b>${localize("covers.info.selection_title", lang)}</b><br />
-            ${localize("covers.info.selection_body", lang)}
-            <br /><br />
-            <b>${localize("covers.info.schedule_title", lang)}</b><br />
-            ${localize("covers.info.schedule_body", lang)}
-            <div class="yaml-block">
-              ${unsafeHTML(
-                '<span class="yaml-key">schedule</span>:\n' +
-                  '  <span class="yaml-key">cover_evening</span>:\n' +
-                  '    <span class="yaml-key">name</span>: <span class="yaml-value">Cover Evening</span>\n' +
-                  '    <span class="yaml-key">monday</span>:\n' +
-                  '      - <span class="yaml-key">from</span>: <span class="yaml-value">"20:00:00"</span>\n' +
-                  '        <span class="yaml-key">to</span>: <span class="yaml-value">"06:00:00"</span>\n' +
-                  '        <span class="yaml-key">data</span>:\n' +
-                  '          <span class="yaml-key">position</span>: <span class="yaml-value">10</span>',
-              )}
-            </div>
-            <b>${localize("covers.info.solar_title", lang)}</b><br />
-            ${localize("covers.info.solar_body", lang)}
-            <br /><br />
-            <b>${localize("covers.info.night_title", lang)}</b><br />
-            ${localize("covers.info.night_body", lang)}
-            <br /><br />
-            <b>${localize("covers.info.override_title", lang)}</b><br />
-            ${localize("covers.info.override_body", lang)}
-            <br /><br />
-            <b>${localize("covers.info.priority_title", lang)}</b><br />
-            ${localize("covers.info.priority_body", lang)}
-            <br /><br />
-            <b>${localize("covers.info.entities_title", lang)}</b><br />
-            ${localize("covers.info.entities_body", lang)}
-          </div>
+          ${coversHelp(lang)}
           <rs-covers-section
+            @open-schedule-editor=${this._onOpenScheduleEditor}
+            .rooms=${this.rooms}
             .hass=${this.hass}
             .area=${this.area}
             .editing=${true}
@@ -1016,8 +1341,11 @@ export class RsRoomDetail extends LitElement {
           open
           icon="mdi:swap-horizontal"
           .heading=${localize("room.section.heat_source", lang)}
+          hasInfo
+          .error=${this._error}
           @rs-dialog-closed=${this._closeEdit}
         >
+          ${heatSourceHelp(lang)}
           <rs-heat-source-section
             .hass=${this.hass}
             .editing=${true}
@@ -1025,6 +1353,10 @@ export class RsRoomDetail extends LitElement {
             .primaryDelta=${this._heatSourcePrimaryDelta}
             .outdoorThreshold=${this._heatSourceOutdoorThreshold}
             .acMinOutdoor=${this._heatSourceAcMinOutdoor}
+            .priceAware=${this._heatSourcePriceAware}
+            .priceConfigured=${this.priceConfigured}
+            .outdoorTemp=${this.outdoorTemp}
+            .climateMode=${this._climateMode}
             @setting-changed=${this._onHeatSourceSettingChanged}
           ></rs-heat-source-section>
         </rs-edit-dialog>`;
@@ -1033,14 +1365,58 @@ export class RsRoomDetail extends LitElement {
 
   // ---- Child event handlers ----
 
-  private _onModeChanged(e: CustomEvent<{ mode: ClimateMode }>) {
-    this._climateMode = e.detail.mode;
+  private _onModeChanged(e: CustomEvent<{ value: ClimateMode }>) {
+    e.stopPropagation();
+    this._climateMode = e.detail.value;
     this._autoSave();
   }
 
+  /**
+   * The schedule dialog opens the editor page: a pending room save (e.g. the just created
+   * helper's assignment) goes out first, the page switch unmounts this element.
+   */
+  private async _onOpenScheduleEditor(
+    e: CustomEvent<{ entityId: string; kind?: "climate" | "cover" }>,
+  ) {
+    e.stopPropagation();
+    if (this._saveDebounce) {
+      clearTimeout(this._saveDebounce);
+      this._saveDebounce = undefined;
+      await this._doSave();
+    }
+    this._editing = null;
+    this.dispatchEvent(
+      new CustomEvent("open-schedule-editor", {
+        detail: {
+          entityId: e.detail.entityId,
+          areaId: this.area.area_id,
+          kind: e.detail.kind ?? "climate",
+        },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
   private _onSchedulesChanged(e: CustomEvent<{ value: ScheduleEntry[] }>) {
-    this._schedules = e.detail.value;
+    const before = this._schedules;
+    const next = e.detail.value;
+    this._schedules = next;
     this._autoSave();
+    // Removing is easily undone, so it asks nothing and offers Undo instead
+    const removed = before.find((s) => !next.some((n) => n.entity_id === s.entity_id));
+    if (removed && next.length < before.length) {
+      const l = this.hass.language;
+      const name =
+        (this.hass.states[removed.entity_id]?.attributes?.friendly_name as string) ||
+        removed.entity_id;
+      showToast(
+        this,
+        localize("schedule.removed", l, { name }),
+        l,
+        this._undoAction({ schedules: before }, () => (this._schedules = before)),
+      );
+    }
   }
 
   private _onScheduleSelectorChanged(e: CustomEvent<{ value: string }>) {
@@ -1067,23 +1443,53 @@ export class RsRoomDetail extends LitElement {
   }
 
   /**
-   * Only where the pre-heat lead applies: MPC with a room sensor, not cool_only. Underfloor
-   * heating pre-heats through its own control, unless an orchestrated AC heats the room.
+   * Undo for a toast, which outlives the room page. While the page still shows this room the
+   * undo goes through the auto-save; a detached page, or one reused for another room, would
+   * save its own state, so then only the changed field goes to the store.
    */
-  private _showPreheat(): boolean {
-    if (
-      this.controlMode !== "mpc" ||
-      !this._selectedTempSensor ||
-      this._climateMode === "cool_only"
-    ) {
-      return false;
-    }
-    const acHeats = this._heatSourceOrchestration && this._devices.some((d) => d.type === "ac");
-    return resolveHeatingSystemType(this._devices) !== "underfloor" || acHeats;
+  private _undoAction(changes: Record<string, unknown>, restore: () => void): () => void {
+    const areaId = this.area.area_id;
+    return () => {
+      if (this.isConnected && this.area.area_id === areaId) {
+        restore();
+        this._autoSave();
+        return;
+      }
+      this.hass
+        .callWS({ type: "roommind/rooms/save", area_id: areaId, ...changes })
+        .catch((err: unknown) => {
+          // eslint-disable-next-line no-console
+          console.error("Undo failed:", err);
+        });
+    };
+  }
+
+  /**
+   * Presence detection switches this room: on globally, someone in the global list (the
+   * presence section says the same), not ignored.
+   */
+  private _presenceActive(): boolean {
+    return this.presenceEnabled && !this._ignorePresence && this.presencePersons.length > 0;
+  }
+
+  private _preheatSides(): PreheatSides {
+    return preheatSides({
+      controlMode: this.controlMode,
+      tempSensor: this._selectedTempSensor,
+      startsEarly: this._schedules.length > 0 || this._priceShift > 0,
+      climateMode: this._climateMode,
+      devices: this._devices,
+      heatSourceOrchestration: this._heatSourceOrchestration,
+    });
   }
 
   private _onPreheatChanged(e: CustomEvent<{ value: boolean }>) {
     this._preheatEnabled = e.detail.value;
+    this._autoSave();
+  }
+
+  private _onPriceShiftChanged(e: CustomEvent<{ value: number }>) {
+    this._priceShift = e.detail.value;
     this._autoSave();
   }
 
@@ -1095,6 +1501,21 @@ export class RsRoomDetail extends LitElement {
   private _onEcoCoolChanged(e: CustomEvent<{ value: number }>) {
     this._ecoCool = e.detail.value;
     if (this._ecoHeat > this._ecoCool) this._ecoHeat = this._ecoCool;
+    this._autoSave();
+  }
+
+  /** The away level starts from eco: the first change on one side fixes both. */
+  private _onAwayHeatChanged(e: CustomEvent<{ value: number }>) {
+    this._awayHeat = e.detail.value;
+    this._awayCool ??= this._ecoCool;
+    if (this._awayCool < this._awayHeat) this._awayCool = this._awayHeat;
+    this._autoSave();
+  }
+
+  private _onAwayCoolChanged(e: CustomEvent<{ value: number }>) {
+    this._awayCool = e.detail.value;
+    this._awayHeat ??= this._ecoHeat;
+    if (this._awayHeat > this._awayCool) this._awayHeat = this._awayCool;
     this._autoSave();
   }
 
@@ -1124,8 +1545,26 @@ export class RsRoomDetail extends LitElement {
     this._autoSave();
   }
 
+  /** Heating or cooling only, or both: a choice only where the room can do both (#266). */
+  private _roomFanChoice(): boolean {
+    return this._climateMode === "auto" && this._devices.some((d) => d.type === "ac");
+  }
+
+  /**
+   * AC dry is offered where it can run: room sensor, not heat only, an AC listing `dry` (#440).
+   * Once switched off it stays visible while the room has an AC, so it can be switched back on.
+   */
+  private _acDryChoice(): boolean {
+    if (!this._selectedTempSensor || this._climateMode === "heat_only") return false;
+    return this._devices.some((d) => {
+      if (d.type !== "ac") return false;
+      const modes = this.hass.states[d.entity_id]?.attributes?.hvac_modes;
+      return !this._acDryEnabled || (Array.isArray(modes) && modes.includes("dry"));
+    });
+  }
+
   private _onSensorChanged(
-    e: CustomEvent<{ key: string; value: string | string[] | number | boolean }>,
+    e: CustomEvent<{ key: string; value: string | string[] | number | boolean | null }>,
   ) {
     const { key, value } = e.detail;
     if (key === "temperature_sensor") {
@@ -1138,12 +1577,42 @@ export class RsRoomDetail extends LitElement {
       this._occupancyEcoEnabled = value as boolean;
     } else if (key === "occupancy_eco_delay") {
       this._occupancyEcoDelay = value as number;
+    } else if (key === "co2_sensor") {
+      this._co2Sensor = value as string;
+    } else if (key === "co2_threshold") {
+      this._co2Threshold = value as number;
+    } else if (key === "voc_sensor") {
+      this._vocSensor = value as string;
+    } else if (key === "voc_threshold") {
+      this._vocThreshold = value as number | null;
+    } else if (key === "ventilation_entity") {
+      this._ventilationEntity = value as string;
+    } else if (key === "humidity_max") {
+      this._humidityMax = value as number | null;
+    } else if (key === "humidity_min") {
+      this._humidityMin = value as number | null;
+    } else if (key === "dehumidifier_entity") {
+      this._dehumidifierEntity = value as string;
+    } else if (key === "humidifier_entity") {
+      this._humidifierEntity = value as string;
+    } else if (key === "solar_sensor") {
+      this._solarSensor = value as string;
+    } else if (key === "room_fan_entity") {
+      this._roomFanEntity = value as string;
+    } else if (key === "room_fan_mode") {
+      this._roomFanMode = value as RoomFanMode;
+    } else if (key === "ac_dry_enabled") {
+      this._acDryEnabled = value as boolean;
     } else if (key === "window_sensors") {
       this._selectedWindowSensors = new Set(value as string[]);
     } else if (key === "window_open_delay") {
       this._windowOpenDelay = value as number;
     } else if (key === "window_close_delay") {
       this._windowCloseDelay = value as number;
+    } else if (key === "mold_enabled") {
+      this._moldEnabled = value as boolean;
+    } else if (key === "mold_prevention_intensity") {
+      this._moldPreventionIntensity = value as string;
     }
     this._autoSave();
   }
@@ -1194,6 +1663,24 @@ export class RsRoomDetail extends LitElement {
     this._autoSave();
   }
 
+  /** Lives here, not in the dialog: Undo still works after the dialog was closed. */
+  private _onCoverSchedules(next: CoverScheduleEntry[]) {
+    const before = this._coverSchedules;
+    this._coverSchedules = next;
+    const removed = before.find((s) => !next.some((n) => n.entity_id === s.entity_id));
+    if (!removed || next.length >= before.length) return;
+    const l = this.hass.language;
+    const name =
+      (this.hass.states[removed.entity_id]?.attributes?.friendly_name as string) ||
+      removed.entity_id;
+    showToast(
+      this,
+      localize("covers.schedule_removed", l, { name }),
+      l,
+      this._undoAction({ cover_schedules: before }, () => (this._coverSchedules = before)),
+    );
+  }
+
   private _onCoverSettingChanged(e: CustomEvent<{ key: string; value: unknown }>) {
     const { key, value } = e.detail;
     e.stopPropagation();
@@ -1201,7 +1688,7 @@ export class RsRoomDetail extends LitElement {
     else if (key === "covers_deploy_threshold") this._coversDeployThreshold = value as number;
     else if (key === "covers_min_position") this._coversMinPosition = value as number;
     else if (key === "covers_override_minutes") this._coversOverrideMinutes = value as number;
-    else if (key === "cover_schedules") this._coverSchedules = value as CoverScheduleEntry[];
+    else if (key === "cover_schedules") this._onCoverSchedules(value as CoverScheduleEntry[]);
     else if (key === "cover_schedule_selector_entity")
       this._coverScheduleSelectorEntity = value as string;
     else if (key === "covers_night_close") this._coversNightClose = value as boolean;
@@ -1227,8 +1714,10 @@ export class RsRoomDetail extends LitElement {
         type: "roommind/covers/clear_override",
         area_id: this.area.area_id,
       });
-    } catch {
+    } catch (err) {
       this._optimisticCoverResume = false;
+      const l = this.hass.language;
+      this._error = errorText(err, localize("room.error_save_fallback", l), l);
     }
   }
 
@@ -1242,6 +1731,7 @@ export class RsRoomDetail extends LitElement {
     else if (key === "heat_source_outdoor_threshold")
       this._heatSourceOutdoorThreshold = value as number;
     else if (key === "heat_source_ac_min_outdoor") this._heatSourceAcMinOutdoor = value as number;
+    else if (key === "heat_source_price_aware") this._heatSourcePriceAware = value as boolean;
     this._autoSave();
   }
 
@@ -1249,150 +1739,6 @@ export class RsRoomDetail extends LitElement {
 
   private _onClimateControlToggle(e: CustomEvent) {
     this._climateControlEnabled = e.detail;
-    this._autoSave();
-  }
-
-  private _onScheduleEditRequest = (e: CustomEvent<{ entityId: string }>) => {
-    e.stopPropagation();
-    this._scheduleEditorEntity = e.detail.entityId;
-  };
-
-  private _onScheduleEditorClosed = (e: Event) => {
-    e.stopPropagation();
-    this._scheduleEditorEntity = null;
-  };
-
-  private _onScheduleSaved = (
-    e: CustomEvent<{
-      entityId: string;
-      created: boolean;
-      replaces: string | null;
-      nightTemp: number | null;
-    }>,
-  ) => {
-    e.stopPropagation();
-    const { entityId, created, replaces, nightTemp } = e.detail;
-    let changed = false;
-    if (created && entityId && !this._schedules.some((s) => s.entity_id === entityId)) {
-      const idx = replaces ? this._schedules.findIndex((s) => s.entity_id === replaces) : -1;
-      // A copied YAML schedule takes the place of its original.
-      this._schedules =
-        idx >= 0
-          ? this._schedules.map((s, i) => (i === idx ? { entity_id: entityId } : s))
-          : [...this._schedules, { entity_id: entityId }];
-      changed = true;
-    }
-    if (nightTemp !== null && this._setNightTemp(nightTemp)) changed = true;
-    if (changed) this._autoSave();
-    this._quickTemps()?.refresh();
-  };
-
-  private _quickTemps(): RsQuickTemps | null {
-    return this.shadowRoot?.querySelector("rs-quick-temps") ?? null;
-  }
-
-  /** The schedule in force: the backend's active index, else the first one. */
-  private _activeScheduleEntity(): string {
-    const idx = this.config?.live?.active_schedule_index ?? -1;
-    return this._schedules[idx >= 0 ? idx : 0]?.entity_id ?? "";
-  }
-
-  private _onQuickTempChanged = async (
-    e: CustomEvent<{ field: QuickTempField; value: number | null }>,
-  ) => {
-    e.stopPropagation();
-    const { field, value } = e.detail;
-    if (field === "night" && value !== null) {
-      if (this._setNightTemp(value)) this._autoSave();
-    } else if (field === "away") {
-      this._awayHeat = value;
-      this._autoSave();
-    } else if (field === "day" && value !== null) {
-      // Comfort is the day value of blocks without their own temperature, and of rooms without a schedule.
-      this._comfortHeat = value;
-      if (this._comfortCool < value) this._comfortCool = value;
-      this._autoSave();
-      const schedule = this._activeScheduleEntity();
-      if (schedule) {
-        try {
-          const display = Math.round(toDisplay(value, this.hass) * 10) / 10;
-          await writeDayTemperature(this.hass, schedule, this._climateMode, { heat: display });
-        } catch (err) {
-          this._error = err instanceof Error ? err.message : String(err);
-        }
-      }
-    }
-  };
-
-  /** Night = what applies outside the schedule blocks, i.e. the room's eco temperature (°C). */
-  private _setNightTemp(celsius: number): boolean {
-    const v = Math.round(celsius * 10) / 10;
-    if (this._climateMode === "cool_only") {
-      if (v === this._ecoCool) return false;
-      this._ecoCool = v;
-    } else {
-      if (v === this._ecoHeat) return false;
-      this._ecoHeat = v;
-      // Keep the auto dead-band valid.
-      if (this._ecoCool < v) this._ecoCool = v;
-    }
-    return true;
-  }
-
-  /**
-   * A target change on the room thermostat becomes the new day temperature of
-   * the active schedule (all blocks, all week) while a block is running, or
-   * the night (eco) temperature outside the blocks. Falls back to the normal
-   * temporary override when there is no schedule that can be changed.
-   */
-  private _onThermostatSetTemperature = async (data: Record<string, unknown>): Promise<boolean> => {
-    if (!this._thermostatWritesSchedule || this._schedules.length === 0) return false;
-    const temps = targetsFromServiceData(data, this._climateMode);
-    if (!temps) return false;
-    const idx = this.config?.live?.active_schedule_index ?? -1;
-    const scheduleId = this._schedules[idx >= 0 ? idx : 0]?.entity_id;
-    const st = scheduleId ? this.hass.states[scheduleId] : undefined;
-    if (!scheduleId || !st) return false;
-
-    if (st.state === "on") {
-      if (!(await writeDayTemperature(this.hass, scheduleId, this._climateMode, temps))) {
-        return false;
-      }
-      this._quickTemps()?.refresh();
-    } else {
-      const night = this._climateMode === "cool_only" ? temps.cool : temps.heat;
-      if (night === undefined) return false;
-      if (this._setNightTemp(toCelsius(night, this.hass))) {
-        this._autoSave();
-        await this._flushPending();
-      }
-    }
-    const climateEntity = data.entity_id as string;
-    // An override would hide the new schedule temperature; return to the schedule and refresh.
-    if (this.config?.live?.override_active) {
-      await this.hass.callService("climate", "set_preset_mode", {
-        entity_id: climateEntity,
-        preset_mode: "none",
-      });
-    } else {
-      await this.hass.callService("homeassistant", "update_entity", { entity_id: climateEntity });
-    }
-    return true;
-  };
-
-  /** Send a debounced save now and wait until it is stored. */
-  private async _flushPending() {
-    this._flushSave();
-    if (this._saveInFlight) await this._saveInFlight.catch(() => undefined);
-  }
-
-  private _onThermostatWritesScheduleToggle(e: CustomEvent<boolean>) {
-    this._thermostatWritesSchedule = e.detail;
-    this._autoSave();
-  }
-
-  private _onShowThermostatToggle(e: CustomEvent<boolean>) {
-    this._showThermostat = e.detail;
     this._autoSave();
   }
 
@@ -1410,15 +1756,13 @@ export class RsRoomDetail extends LitElement {
 
   private _autoSave() {
     this._dirty = true;
-    this._editSeq++;
     if (this._saveDebounce) clearTimeout(this._saveDebounce);
     this._saveDebounce = setTimeout(() => {
       this._saveDebounce = undefined;
       void this._doSave();
-    }, SAVE_DEBOUNCE_MS);
+    }, 500);
   }
 
-  /** Send a pending debounced save right away (room switch, leaving the view). */
   private _flushSave(areaId?: string) {
     if (!this._saveDebounce) return;
     clearTimeout(this._saveDebounce);
@@ -1426,87 +1770,29 @@ export class RsRoomDetail extends LitElement {
     void this._doSave(areaId);
   }
 
-  private _buildSavePayload(areaId: string): Record<string, unknown> {
-    return {
-      type: "roommind/rooms/save",
-      area_id: areaId,
-      devices: this._devices,
-      temperature_sensor: this._selectedTempSensor,
-      humidity_sensor: this._selectedHumiditySensor,
-      occupancy_sensors: [...this._selectedOccupancySensors],
-      occupancy_eco_enabled: this._occupancyEcoEnabled,
-      occupancy_eco_delay: this._occupancyEcoDelay,
-      preheat_enabled: this._preheatEnabled,
-      follow_device_setpoint: this._followDeviceSetpoint,
-      window_sensors: [...this._selectedWindowSensors],
-      window_open_delay: this._windowOpenDelay,
-      window_close_delay: this._windowCloseDelay,
-      climate_mode: this._climateMode,
-      schedules: this._schedules,
-      schedule_selector_entity: this._scheduleSelectorEntity,
-      comfort_heat: this._comfortHeat,
-      comfort_cool: this._comfortCool,
-      eco_heat: this._ecoHeat,
-      eco_cool: this._ecoCool,
-      presence_persons: this._selectedPresencePersons.filter((p) => p),
-      display_name: this._displayName,
-      covers: [...this._selectedCovers],
-      climate_control_enabled: this._climateControlEnabled,
-      show_thermostat: this._showThermostat,
-      thermostat_writes_schedule: this._thermostatWritesSchedule,
-      away_heat: this._awayHeat,
-      covers_auto_enabled: this._coversAutoEnabled,
-      covers_deploy_threshold: this._coversDeployThreshold,
-      covers_min_position: this._coversMinPosition,
-      covers_override_minutes: this._coversOverrideMinutes,
-      cover_schedules: this._coverSchedules,
-      cover_schedule_selector_entity: this._coverScheduleSelectorEntity,
-      covers_night_close: this._coversNightClose,
-      covers_night_position: this._coversNightPosition,
-      covers_snap_deploy: this._coversSnapDeploy,
-      covers_window_hold: this._coversWindowHold,
-      cover_orientations: this._coverOrientations,
-      covers_night_close_elevation: this._coversNightCloseElevation,
-      covers_night_close_offset_minutes: this._coversNightCloseOffsetMinutes,
-      covers_outdoor_min_temp: this._coversOutdoorMinTemp,
-      cover_min_positions: this._coverMinPositions,
-      ignore_presence: this._ignorePresence,
-      is_outdoor: this._isOutdoor,
-      valve_protection_exclude: [...this._valveProtectionExclude],
-      heat_source_orchestration: this._heatSourceOrchestration,
-      heat_source_primary_delta: this._heatSourcePrimaryDelta,
-      heat_source_outdoor_threshold: this._heatSourceOutdoorThreshold,
-      heat_source_ac_min_outdoor: this._heatSourceAcMinOutdoor,
-    };
-  }
-
   private async _doSave(areaId: string = this.area.area_id) {
-    // Snapshot synchronously so later edits or a room switch cannot leak into this save.
-    const payload = this._buildSavePayload(areaId);
-    const seq = this._editSeq;
-    const previous = this._saveInFlight;
-    const run = (async () => {
-      if (previous) await previous.catch(() => undefined);
-      await this._sendSave(payload, seq);
-    })();
-    this._saveInFlight = run;
-    try {
-      await run;
-    } finally {
-      if (this._saveInFlight === run) this._saveInFlight = null;
-    }
-  }
-
-  private async _sendSave(payload: Record<string, unknown>, seq: number) {
     fireSaveStatus(this, "saving");
     this._error = "";
 
     try {
-      await this.hass.callWS(payload);
+      const local = this._localFields();
+      const stored = this._stored;
+      // Only what changed here: a field changed elsewhere since the last poll stays as it is
+      const changes = stored
+        ? Object.fromEntries(
+            Object.entries(local).filter(([key, value]) => !sameValue(value, stored[key])),
+          )
+        : local;
+      await this.hass.callWS({ type: "roommind/rooms/save", area_id: areaId, ...changes });
+      // Stored now: changing a field straight back must go out again, even before the next poll
+      if (this._storedArea === areaId) {
+        this._stored = { ...(this._stored ?? {}), ...changes };
+        const at = Date.now();
+        for (const [key, value] of Object.entries(changes))
+          this._unconfirmed.set(key, { value, at });
+      }
 
-      // Newer edits keep the view dirty; their own debounced save follows.
-      if (seq === this._editSeq && !this._saveDebounce) this._dirty = false;
-      this._saveRetries = 0;
+      this._dirty = false;
       fireSaveStatus(this, "saved");
 
       this.dispatchEvent(
@@ -1516,26 +1802,9 @@ export class RsRoomDetail extends LitElement {
         }),
       );
     } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : localize("room.error_save_fallback", this.hass.language);
-      this._error = message;
+      const l = this.hass.language;
+      this._error = errorText(err, localize("room.error_save_fallback", l), l);
       fireSaveStatus(this, "error");
-      // A dropped connection should not lose the edit: retry the latest state a few times.
-      if (
-        this.isConnected &&
-        payload.area_id === this.area?.area_id &&
-        seq === this._editSeq &&
-        !this._saveDebounce &&
-        this._saveRetries < SAVE_MAX_RETRIES
-      ) {
-        this._saveRetries++;
-        this._saveDebounce = setTimeout(() => {
-          this._saveDebounce = undefined;
-          void this._doSave(payload.area_id as string);
-        }, SAVE_RETRY_DELAY_MS * this._saveRetries);
-      }
     }
   }
 }

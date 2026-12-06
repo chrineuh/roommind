@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from custom_components.roommind.const import MOLD_PREVENTION_RELEASE_MINUTES
 
 from .conftest import (
     SAMPLE_ROOM,
@@ -267,6 +271,11 @@ class TestMoldRiskDetection:
             ),
         )
         hass.services.async_call = AsyncMock()
+        # The notification is delivered in a background task (#502)
+        tasks: list[asyncio.Task] = []
+        hass.async_create_background_task = MagicMock(
+            side_effect=lambda coro, name: tasks.append(asyncio.ensure_future(coro)) or tasks[-1]
+        )
 
         coordinator = _create_coordinator(hass, mock_config_entry)
         with patch(
@@ -274,9 +283,59 @@ class TestMoldRiskDetection:
             return_value="Living Room",
         ):
             await coordinator._async_update_data()
+        await asyncio.gather(*tasks)
 
         mold_calls = [c for c in hass.services.async_call.call_args_list if c[0][0] == "notify"]
         assert len(mold_calls) >= 1
+
+    @pytest.mark.asyncio
+    async def test_notification_state_is_saved_and_survives_a_restart(self, hass, mock_config_entry):
+        """The sent message is stored; after a restart the same risk sends no second one (#592)."""
+        settings = {
+            "mold_detection_enabled": True,
+            "mold_notifications_enabled": True,
+            "mold_sustained_minutes": 0,
+            "outdoor_temp_sensor": "sensor.outdoor_temp",
+        }
+        store = _make_store_mock({"living_room_abc12345": SAMPLE_ROOM})
+        store.get_settings.return_value = settings
+        hass.data = {"roommind": {"store": store}}
+        hass.states.get = MagicMock(side_effect=make_mock_states_get(humidity="75.0", outdoor_temp="0.0"))
+        hass.services.async_call = AsyncMock()
+
+        with patch("custom_components.roommind.managers.mold_manager.async_send_mold_notification") as send:
+            coordinator = _create_coordinator(hass, mock_config_entry)
+            await coordinator._async_update_data()
+            await coordinator._async_update_data()
+            assert send.call_count == 1
+            saved = [
+                c.args[0]["mold_notify_state"]
+                for c in store.async_save_settings.await_args_list
+                if "mold_notify_state" in c.args[0]
+            ]
+            assert len(saved) == 1
+            assert saved[0]["detect_living_room_abc12345"]["open"] is True
+
+            store.get_settings.return_value = {**settings, "mold_notify_state": saved[0]}
+            restarted = _create_coordinator(hass, mock_config_entry)
+            with patch("custom_components.roommind.managers.mold_manager.time.time", return_value=time.time() + 7200):
+                await restarted._async_update_data()
+            assert send.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_notification_state_of_a_room_deleted_while_ha_was_down_is_dropped(self, hass, mock_config_entry):
+        gone = {"detect_bath_gone": {"sent": time.time() - 60, "open": True, "severity": 1}}
+        store = _make_store_mock({"living_room_abc12345": SAMPLE_ROOM})
+        store.get_settings.return_value = {"mold_notify_state": gone}
+        hass.data = {"roommind": {"store": store}}
+        hass.states.get = MagicMock(side_effect=make_mock_states_get())
+        hass.services.async_call = AsyncMock()
+
+        coordinator = _create_coordinator(hass, mock_config_entry)
+        await coordinator._async_update_data()
+
+        assert coordinator._mold_manager.get_state() == {}
+        store.async_save_settings.assert_any_await({"mold_notify_state": {}})
 
     @pytest.mark.asyncio
     async def test_mold_hysteresis_clearing(
@@ -307,7 +366,8 @@ class TestMoldRiskDetection:
         room = data["rooms"]["living_room_abc12345"]
         assert room["mold_prevention_active"] is True
 
-        # Cycle 2: Conditions improve (warm outside) -> risk ok, surface RH well below threshold
+        # Cycle 2: Conditions improve (warm outside) -> risk ok, surface RH well below threshold;
+        # the boost holds MOLD_PREVENTION_RELEASE_MINUTES before it ends
         hass.states.get = MagicMock(
             side_effect=make_mock_states_get(
                 humidity="40.0",
@@ -315,6 +375,11 @@ class TestMoldRiskDetection:
             ),
         )
         data = await coordinator._async_update_data()
+        assert data["rooms"]["living_room_abc12345"]["mold_prevention_active"] is True
+
+        later = time.time() + MOLD_PREVENTION_RELEASE_MINUTES * 60 + 1
+        with patch("custom_components.roommind.managers.mold_manager.time.time", return_value=later):
+            data = await coordinator._async_update_data()
         room = data["rooms"]["living_room_abc12345"]
         assert room["mold_prevention_active"] is False
         assert room["mold_prevention_delta"] == 0.0
@@ -408,3 +473,151 @@ class TestMoldRiskDetection:
         # Mold prevention should override force_off
         assert room["mold_prevention_active"] is True
         assert room["force_off"] is False
+
+
+class TestMoldPreventionNeedsHeating:
+    """Prevention raises the target only where something can heat; the risk counts everywhere."""
+
+    _SETTINGS = {
+        "mold_detection_enabled": True,
+        "mold_prevention_enabled": True,
+        "mold_prevention_intensity": "medium",
+        "outdoor_temp_sensor": "sensor.outdoor_temp",
+    }
+
+    async def _run(self, hass, mock_config_entry, room, extra=None):
+        store = _make_store_mock({"living_room_abc12345": room})
+        store.get_settings.return_value = dict(self._SETTINGS)
+        hass.data = {"roommind": {"store": store}}
+        hass.states.get = MagicMock(
+            side_effect=make_mock_states_get(humidity="75.0", outdoor_temp="0.0", extra=extra),
+        )
+        hass.services.async_call = AsyncMock()
+        coordinator = _create_coordinator(hass, mock_config_entry)
+        data = await coordinator._async_update_data()
+        return data["rooms"]["living_room_abc12345"]
+
+    @pytest.mark.asyncio
+    async def test_room_without_devices_gets_no_prevention(self, hass, mock_config_entry):
+        room = {**SAMPLE_ROOM, "devices": [], "thermostats": [], "acs": []}
+        state = await self._run(hass, mock_config_entry, room)
+        assert state["mold_risk_level"] == "critical"
+        assert state["mold_prevention_active"] is False
+        assert state["mold_prevention_delta"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_cool_only_room_gets_no_prevention(self, hass, mock_config_entry):
+        room = {
+            **SAMPLE_ROOM,
+            "climate_mode": "cool_only",
+            "devices": [{"entity_id": "climate.living_ac", "type": "ac", "role": "auto", "heating_system_type": ""}],
+            "thermostats": [],
+            "acs": ["climate.living_ac"],
+        }
+        extra = {"climate.living_ac": ("off", {"hvac_modes": ["off", "cool", "heat"]})}
+        state = await self._run(hass, mock_config_entry, room, extra)
+        assert state["mold_risk_level"] == "critical"
+        assert state["mold_prevention_active"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("modes", "expected"),
+        [(["off", "cool", "heat"], True), (["off", "cool"], False)],
+        ids=["heat_pump", "cooling_only_unit"],
+    )
+    async def test_ac_room_gets_prevention_only_when_the_ac_heats(self, hass, mock_config_entry, modes, expected):
+        room = {
+            **SAMPLE_ROOM,
+            "devices": [{"entity_id": "climate.living_ac", "type": "ac", "role": "auto", "heating_system_type": ""}],
+            "thermostats": [],
+            "acs": ["climate.living_ac"],
+        }
+        extra = {"climate.living_ac": ("off", {"hvac_modes": modes})}
+        state = await self._run(hass, mock_config_entry, room, extra)
+        assert state["mold_risk_level"] == "critical"
+        assert state["mold_prevention_active"] is expected
+
+
+class TestMoldPerRoom:
+    """Per-room mold switch and prevention intensity on top of the global settings."""
+
+    _SETTINGS = {
+        "mold_detection_enabled": True,
+        "mold_prevention_enabled": True,
+        "mold_prevention_intensity": "medium",
+        "outdoor_temp_sensor": "sensor.outdoor_temp",
+    }
+
+    def _setup(self, hass, room):
+        store = _make_store_mock({"living_room_abc12345": room})
+        store.get_settings.return_value = dict(self._SETTINGS)
+        hass.data = {"roommind": {"store": store}}
+        hass.states.get = MagicMock(side_effect=make_mock_states_get(humidity="75.0", outdoor_temp="0.0"))
+        hass.services.async_call = AsyncMock()
+        return store
+
+    @pytest.mark.asyncio
+    async def test_room_switched_off_skips_mold(self, hass, mock_config_entry):
+        self._setup(hass, {**SAMPLE_ROOM, "mold_enabled": False})
+        coordinator = _create_coordinator(hass, mock_config_entry)
+        data = await coordinator._async_update_data()
+
+        room = data["rooms"]["living_room_abc12345"]
+        assert room["mold_risk_level"] == "ok"
+        assert room["mold_prevention_active"] is False
+        assert room["target_temp"] == 21.0
+
+    @pytest.mark.asyncio
+    async def test_room_intensity_overrides_global(self, hass, mock_config_entry):
+        self._setup(hass, {**SAMPLE_ROOM, "mold_prevention_intensity": "strong"})
+        coordinator = _create_coordinator(hass, mock_config_entry)
+        data = await coordinator._async_update_data()
+
+        room = data["rooms"]["living_room_abc12345"]
+        assert room["mold_prevention_delta"] == 3.0
+        assert room["target_temp"] == 24.0
+
+    @pytest.mark.asyncio
+    async def test_empty_room_intensity_uses_global(self, hass, mock_config_entry):
+        self._setup(hass, {**SAMPLE_ROOM, "mold_prevention_intensity": ""})
+        coordinator = _create_coordinator(hass, mock_config_entry)
+        data = await coordinator._async_update_data()
+
+        assert data["rooms"]["living_room_abc12345"]["mold_prevention_delta"] == 2.0
+
+    @pytest.mark.asyncio
+    async def test_switching_room_off_ends_running_prevention(self, hass, mock_config_entry):
+        store = self._setup(hass, SAMPLE_ROOM)
+        coordinator = _create_coordinator(hass, mock_config_entry)
+        data = await coordinator._async_update_data()
+        assert data["rooms"]["living_room_abc12345"]["mold_prevention_active"] is True
+
+        store.get_rooms.return_value = {"living_room_abc12345": {**SAMPLE_ROOM, "mold_enabled": False}}
+        with patch("custom_components.roommind.managers.mold_manager.dismiss_mold_notification") as dismiss:
+            data = await coordinator._async_update_data()
+
+        assert data["rooms"]["living_room_abc12345"]["mold_prevention_active"] is False
+        assert {c.args[2] for c in dismiss.call_args_list} == {"risk", "prevention"}
+        assert "living_room_abc12345" not in coordinator._mold_manager._risk_since
+
+    @pytest.mark.asyncio
+    async def test_switching_mold_off_globally_ends_running_prevention(self, hass, mock_config_entry):
+        store = self._setup(hass, SAMPLE_ROOM)
+        coordinator = _create_coordinator(hass, mock_config_entry)
+        data = await coordinator._async_update_data()
+        assert data["rooms"]["living_room_abc12345"]["mold_prevention_active"] is True
+
+        store.get_settings.return_value = {
+            **self._SETTINGS,
+            "mold_detection_enabled": False,
+            "mold_prevention_enabled": False,
+        }
+        with patch("custom_components.roommind.managers.mold_manager.dismiss_mold_notification") as dismiss:
+            data = await coordinator._async_update_data()
+            await coordinator._async_update_data()
+
+        assert data["rooms"]["living_room_abc12345"]["mold_prevention_active"] is False
+        assert data["rooms"]["living_room_abc12345"]["target_temp"] == 21.0
+        # once per kind, not again on the next cycle
+        assert sorted(c.args[2] for c in dismiss.call_args_list) == ["prevention", "risk"]
+        assert "living_room_abc12345" not in coordinator._mold_manager._risk_since

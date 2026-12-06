@@ -5,8 +5,10 @@ Add one: write ``def name(run, **args) -> list[Violation]`` and register it in I
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from .load import Interval, RunData
@@ -318,6 +320,28 @@ def no_rejected_commands(run: RunData) -> list[Violation]:
     ]
 
 
+_FAILED_CALL = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+) WARNING \([^)]*\) \[custom_components\.roommind[^\]]*\] (.*failed on '.*)$"
+)
+
+
+def no_failed_device_calls(run: RunData) -> list[Violation]:
+    """No device call RoomMind logs as "... failed on '<entity>'", e.g. one HA validates out of range (#544).
+
+    HA rejects such a call before the device sees it, so it is missing from the command log.
+    HA logs in the host's local time (on the virtual clock), not in the scenario's zone.
+    """
+    log = run.dir / "logs" / "home-assistant.log" if run.dir is not None else None
+    if log is None or not log.exists():
+        return []
+    out: list[Violation] = []
+    for line in log.read_text(errors="replace").splitlines():
+        if m := _FAILED_CALL.match(line):
+            t = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S.%f").timestamp()
+            out.append(Violation(t, m[2]))
+    return out
+
+
 def window_open_pauses(run: RunData, grace_s: float = 120.0) -> list[Violation]:
     """While a window is open (past its delay) the room is idle (#437).
 
@@ -382,6 +406,31 @@ def no_heat_and_cool_same_group(run: RunData) -> list[Violation]:
             if "heating" in actions and "cooling" in actions:
                 out.append(Violation(s["t"], f"group {group.get('id')}: heating and cooling at once"))
                 break
+    return out
+
+
+def uniform_group_one_mode(run: RunData, grace_s: float = 180.0) -> list[Violation]:
+    """A group with "All in the same mode" never has units heating and cooling at once (#533).
+
+    Mode, not action: an idle unit held in heat at its setback target still keeps an outdoor
+    unit that needs one mode from switching. Dry and fan share the circuit with cooling, not
+    with heating; the master counts like a member. ``grace_s`` covers a cycle plus the report.
+    """
+    out: list[Violation] = []
+    for group in _groups(run):
+        if not group.get("enforce_uniform_mode"):
+            continue
+        units = list(group.get("members", [])) + ([group["master_entity"]] if group.get("master_entity") else [])
+        mixed_since: float | None = None
+        for s in run.samples:
+            modes = {(s["devices"].get(m) or {}).get("mode") for m in units}
+            if "heat" in modes and modes & {"cool", "dry", "fan_only"}:
+                mixed_since = s["t"] if mixed_since is None else mixed_since
+                if s["t"] - mixed_since > grace_s:
+                    out.append(Violation(mixed_since, f"group {group.get('id')}: heating next to cool, dry or fan"))
+                    break
+            else:
+                mixed_since = None
     return out
 
 
@@ -463,6 +512,58 @@ def hold_shows_running_unit(run: RunData) -> list[Violation]:
     return out[:20]
 
 
+def master_rooms_and_delays(run: RunData, tolerance_s: float = 45.0) -> list[Violation]:
+    """A climate master with rooms needed, start delay or run-on follows them.
+
+    It switches on only after enough member rooms heated for the start delay, off only
+    after too few did for the run-on, and is never late by much more than a cycle.
+    ``tolerance_s`` covers a cycle plus the report.
+    """
+    out: list[Violation] = []
+    rooms = run.rooms_config()
+    for group in _groups(run):
+        master = group.get("master_entity") or ""
+        if not master.startswith("climate."):
+            continue
+        need = int(group.get("min_rooms", 1))
+        start_s = float(group.get("start_delay_seconds", 0))
+        run_on_s = float(group.get("run_on_seconds", 0))
+        if need <= 1 and not start_s and not run_on_s:
+            continue
+        members = set(group.get("members", []))
+        areas = [a for a, r in rooms.items() if {d.get("entity_id") for d in r.get("devices", [])} & members]
+        demand = [
+            (o["t"], sum(1 for a in areas if (o.get("rooms", {}).get(a) or {}).get("mode") == "heating") >= need)
+            for o in run.observer
+        ]
+        on = [(s["t"], (s["devices"].get(master) or {}).get("mode") not in (None, "off")) for s in run.samples]
+        for i in range(1, len(on)):
+            t, now_on = on[i]
+            if now_on == on[i - 1][1]:
+                continue
+            hold = start_s if now_on else run_on_s
+            window = [d for tt, d in demand if t - hold + tolerance_s <= tt <= t - tolerance_s]
+            if any(d != now_on for d in window):
+                what = "on before enough rooms heated" if now_on else "off before the run-on ended"
+                out.append(Violation(t, f"group {group.get('id')}: master {what} (delay {hold:.0f} s)"))
+        since: float | None = None
+        since_wanted: bool | None = None
+        j = 0
+        for t, wanted in demand:
+            while j + 1 < len(on) and on[j + 1][0] <= t:
+                j += 1
+            if not on or wanted == on[j][1]:
+                since = None
+                continue
+            if since is None or since_wanted != wanted:
+                since, since_wanted = t, wanted
+            hold = start_s if wanted else run_on_s
+            if t - since > hold + 4 * tolerance_s:
+                out.append(Violation(t, f"group {group.get('id')}: master still {'off' if wanted else 'on'}"))
+                since = None
+    return out[:20]
+
+
 INVARIANTS: dict[str, Callable[..., list[Violation]]] = {
     f.__name__: f
     for f in (
@@ -476,11 +577,14 @@ INVARIANTS: dict[str, Callable[..., list[Violation]]] = {
         setpoints_within_device_range,
         no_full_cooling_at_target,
         no_rejected_commands,
+        no_failed_device_calls,
         window_open_pauses,
         no_cover_lowered_over_open_window,
         no_heat_and_cool_same_group,
+        uniform_group_one_mode,
         no_commands_when_climate_off,
         max_commands_per_hour,
+        master_rooms_and_delays,
     )
 }
 DEFAULT_INVARIANTS = (

@@ -1,253 +1,306 @@
 /**
  * rs-settings-compressor – Compressor protection group management.
  */
-import { LitElement, html, css, nothing } from "lit";
-import { customElement, property } from "lit/decorators.js";
+import { html, css, nothing } from "lit";
+import { customElement, property, state } from "lit/decorators.js";
 import type {
   HomeAssistant,
   CompressorGroup,
   CompressorReleaseStatus,
   ConflictResolution,
+  MasterOffMode,
 } from "../../types";
-import { localize } from "../../utils/localize";
+import { localize, type TranslationKey } from "../../utils/localize";
 import { getSelectValue } from "../../utils/events";
 import "../shared/rs-confirm-button";
-import "../shared/rs-toggle-row";
+import "../shared/rs-icon-button";
+import "../shared/rs-edit-dialog";
+import { numberRow } from "../shared/number-row";
+import "../shared/rs-list-row";
+import "../shared/rs-field";
+import "../shared/rs-info-icon";
+import "../shared/rs-segmented";
 import { inputStyles } from "../../styles/input-styles";
+import { formStyles } from "../../styles/form-styles";
+import { toCelsius } from "../../utils/temperature";
+import { alertStyles } from "../../styles/tokens";
+import { RsSettingsBase } from "./rs-settings-base";
+
+/**
+ * Why a group cannot be saved yet, mirroring the backend checks of settings/save: a group needs a
+ * member, a device belongs to one group, a main device is no member and drives one group.
+ * Groups with a problem stay in the page as drafts and are left out of the save.
+ */
+export function compressorGroupProblem(
+  group: CompressorGroup,
+  groups: readonly CompressorGroup[],
+): TranslationKey | null {
+  if (group.members.length === 0) return "compressor.draft_no_members";
+  const others = groups.filter((g) => g !== group);
+  if (group.members.some((m) => others.some((g) => g.members.includes(m))))
+    return "error.duplicate_member";
+  const master = group.master_entity;
+  if (master) {
+    if (group.members.includes(master)) return "error.master_in_members";
+    if (others.some((g) => g.members.includes(master))) return "error.master_is_other_member";
+    if (others.some((g) => g.master_entity === master)) return "error.duplicate_master";
+  }
+  return null;
+}
+
+/** A main device gets a mode (climate) or is turned on and off (switch, input_boolean). */
+const MASTER_DOMAINS = ["climate", "switch", "input_boolean"];
 
 @customElement("rs-settings-compressor")
-export class RsSettingsCompressor extends LitElement {
+export class RsSettingsCompressor extends RsSettingsBase {
   @property({ attribute: false }) public hass!: HomeAssistant;
   @property({ type: Array }) public compressorGroups: CompressorGroup[] = [];
   @property({ attribute: false }) public releaseStatus: Record<string, CompressorReleaseStatus> =
     {};
 
+  /** Id of the group whose dialog is open. */
+  @state() private _editId: string | null = null;
+
   static styles = [
+    ...RsSettingsBase.settingsBaseStyles,
+    alertStyles,
     inputStyles,
+    formStyles,
     css`
-      :host {
-        display: block;
+      .dialog-body {
+        --rs-form-inline: var(--rs-space-6);
       }
-      .group-card {
-        border: 1px solid var(--divider-color);
-        border-radius: 8px;
-        padding: 16px;
-        margin-bottom: 16px;
-      }
-      .member-list {
+      .members {
         display: flex;
         flex-direction: column;
-        gap: 4px;
-        margin: 8px 0;
-      }
-      .member-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 4px 8px;
-        background: var(--card-background-color);
-        border-radius: 4px;
-      }
-      .member-name {
-        font-size: 14px;
-        flex: 1;
-      }
-      .member-area {
-        font-size: 12px;
-        color: var(--secondary-text-color);
-        margin-left: 4px;
-      }
-      .member-missing {
-        color: var(--error-color);
-      }
-      .field-row {
-        margin-top: 12px;
-      }
-      .field-hint {
-        font-size: 12px;
-        color: var(--secondary-text-color);
-        margin-top: 4px;
-      }
-      .section-label {
-        font-size: 14px;
-        font-weight: 500;
-        margin-top: 12px;
-        margin-bottom: 4px;
-      }
-      .add-button {
-        margin-top: 12px;
       }
       .delete-row {
-        margin-top: 16px;
         display: flex;
         justify-content: flex-end;
+        margin-top: var(--rs-space-6);
       }
-      .release-status {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        margin-top: 8px;
-        padding: 8px 12px;
-        border-radius: 8px;
-        font-size: 13px;
-        background: rgba(127, 127, 127, 0.08);
+      .draft-note {
+        margin: 0;
+        font-size: var(--rs-font-sm);
+        line-height: 1.4;
         color: var(--secondary-text-color);
       }
-      .release-status.on {
-        background: rgba(255, 129, 0, 0.12);
-        color: var(--state-climate-heat-color, #ff8100);
+      .group-problem {
+        margin: 0 0 var(--rs-space-2);
       }
-      .heating-link {
-        margin-left: auto;
-        color: var(--primary-color);
-        text-decoration: none;
-        white-space: nowrap;
+      .rs-alert {
+        margin: 0;
       }
-      .release-status ha-icon {
-        --mdc-icon-size: 18px;
-      }
-      .no-groups {
-        color: var(--secondary-text-color);
-        font-size: 14px;
-        padding: 8px 0;
-      }
-      ha-textfield {
+      ha-textfield,
+      ha-select {
         width: 100%;
-      }
-      ha-entity-picker {
-        width: 100%;
-      }
-      .number-fields {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 12px;
-        margin-top: 12px;
-      }
-      @media (max-width: 500px) {
-        .number-fields {
-          grid-template-columns: 1fr;
-        }
       }
     `,
   ];
 
   render() {
     const l = this.hass.language;
+    const groups = this.compressorGroups;
+    const editing = groups.findIndex((g) => g.id === this._editId);
     return html`
       ${
-        this.compressorGroups.length === 0
-          ? html`<div class="no-groups">${localize("compressor.no_groups", l)}</div>`
-          : this.compressorGroups.map((group, idx) => this._renderGroup(group, idx))
+        groups.length
+          ? html`<div class="settings-section first">
+              ${groups.map((group, idx) => this._renderGroupRow(group, idx))}
+            </div>`
+          : nothing
       }
-      <ha-button class="add-button" @click=${this._addGroup}>
-        <ha-icon icon="mdi:plus" slot="icon"></ha-icon>
-        ${localize("compressor.add_group", l)}
-      </ha-button>
+      <div class="settings-section ${groups.length ? "" : "first"}">
+        <rs-list-row
+          clickable
+          plain-icon
+          variant="primary"
+          icon="mdi:plus"
+          .heading=${localize("compressor.add_group", l)}
+          .secondary=${groups.length ? "" : localize("compressor.no_groups", l)}
+          @row-click=${this._addGroup}
+        ></rs-list-row>
+      </div>
+      ${editing >= 0 ? this._renderDialog(groups[editing], editing) : nothing}
     `;
   }
 
-  private _renderGroup(group: CompressorGroup, idx: number) {
+  private _groupLabel(group: CompressorGroup, idx: number): string {
+    return group.name || `${localize("compressor.group", this.hass.language)} ${idx + 1}`;
+  }
+
+  /** One group: name, its devices and main device at a glance; the dialog edits it. */
+  private _renderGroupRow(group: CompressorGroup, idx: number) {
     const l = this.hass.language;
+    const n = group.members.length;
+    const parts = [
+      n === 1
+        ? localize("settings.summary.devices_one", l)
+        : localize("settings.summary.devices", l, { count: n }),
+    ];
+    if (group.master_entity) {
+      const name =
+        (this.hass.states[group.master_entity]?.attributes?.friendly_name as string) ||
+        group.master_entity;
+      parts.push(localize("compressor.summary_master", l, { name }));
+    }
+    if ((group.min_rooms ?? 1) > 1)
+      parts.push(localize("compressor.summary_rooms", l, { count: group.min_rooms ?? 1 }));
+    const problem = compressorGroupProblem(group, this.compressorGroups);
     return html`
-      <div class="group-card">
-        <ha-textfield
-          .value=${group.name}
-          .label=${localize("compressor.group_name", l)}
-          @change=${(e: Event) => {
-            const v = (e.target as HTMLInputElement).value;
-            this._updateGroup(idx, "name", v);
-          }}
-        ></ha-textfield>
+      <rs-list-row
+        clickable
+        chevron
+        icon=${group.master_entity.startsWith("climate.") ? "mdi:water-boiler" : "mdi:hvac"}
+        .heading=${this._groupLabel(group, idx)}
+        .secondary=${parts.join(" · ")}
+        variant=${problem && problem !== "compressor.draft_no_members" ? "warn" : "default"}
+        @row-click=${() => (this._editId = group.id)}
+      ></rs-list-row>
+    `;
+  }
 
-        <div class="section-label">${localize("compressor.members", l)}</div>
-        ${
-          group.members.length > 0
-            ? html`
-                <div class="member-list">
-                  ${group.members.map((eid) => this._renderMember(eid, idx))}
-                </div>
-              `
-            : nothing
+  /** Boiler release settings live in the heating tab; show where and whether it is on. */
+  private _renderRelease(group: CompressorGroup) {
+    const l = this.hass.language;
+    const status = this.releaseStatus[group.id];
+    return html`<section class="group">
+      <h3 class="group-title">${localize("compressor.release_title", l)}</h3>
+      <rs-list-row
+        clickable
+        chevron
+        icon=${group.release_entity ? "mdi:water-boiler" : "mdi:water-boiler-off"}
+        .heading=${localize("compressor.release_open_tab", l)}
+        .secondary=${
+          group.release_entity
+            ? `${localize(status?.on ? "compressor.release_on" : "compressor.release_off", l)} · ${group.release_entity}`
+            : localize("compressor.release_moved", l)
         }
-        <ha-entity-picker
-          .hass=${this.hass}
-          .value=${""}
-          .includeDomains=${["climate"]}
-          .entityFilter=${this._memberFilter}
-          @value-changed=${(e: CustomEvent) => {
-            const v = (e.detail?.value as string) ?? "";
-            if (!v) return;
-            const updated = [...this.compressorGroups];
-            updated[idx] = { ...updated[idx], members: [...updated[idx].members, v] };
-            this._fire(updated);
-            const picker = e.target as HTMLElement & { value?: string };
-            if (picker) picker.value = "";
-          }}
-        ></ha-entity-picker>
-        <div class="field-hint">${localize("compressor.members_hint", l)}</div>
+        @row-click=${this._goHeating}
+      ></rs-list-row>
+    </section>`;
+  }
 
-        <div class="number-fields">
-          <div>
-            <ha-textfield
-              type="number"
-              .value=${String(group.min_run_minutes)}
-              .label=${localize("compressor.min_run", l)}
-              .suffix=${localize("compressor.min_run_suffix", l)}
-              min="1"
-              max="120"
-              step="1"
-              @change=${(e: Event) => {
-                const v = parseInt((e.target as HTMLInputElement).value, 10);
-                if (!isNaN(v) && v >= 1 && v <= 120) this._updateGroup(idx, "min_run_minutes", v);
-              }}
-            ></ha-textfield>
-            <div class="field-hint">${localize("compressor.min_run_hint", l)}</div>
-          </div>
-          <div>
-            <ha-textfield
-              type="number"
-              .value=${String(group.min_off_minutes)}
-              .label=${localize("compressor.min_off", l)}
-              .suffix=${localize("compressor.min_off_suffix", l)}
-              min="1"
-              max="60"
-              step="1"
-              @change=${(e: Event) => {
-                const v = parseInt((e.target as HTMLInputElement).value, 10);
-                if (!isNaN(v) && v >= 1 && v <= 60) this._updateGroup(idx, "min_off_minutes", v);
-              }}
-            ></ha-textfield>
-            <div class="field-hint">${localize("compressor.min_off_hint", l)}</div>
-          </div>
-        </div>
+  private _goHeating = () => {
+    history.replaceState(null, "", "/roommind/heating");
+    window.dispatchEvent(new Event("location-changed"));
+  };
 
-        <div class="section-label">${localize("compressor.master_entity", l)}</div>
-        <ha-entity-picker
-          .hass=${this.hass}
-          .value=${group.master_entity || ""}
-          .includeDomains=${["climate"]}
-          .entityFilter=${this._masterFilter}
-          @value-changed=${(e: CustomEvent) => {
-            this._updateGroup(idx, "master_entity", (e.detail?.value as string) ?? "");
-          }}
-        ></ha-entity-picker>
-        <div class="field-hint">${localize("compressor.master_entity_hint", l)}</div>
-
-        <div class="field-row">
-          <rs-toggle-row
-            .label=${localize("compressor.enforce_uniform_mode", l)}
-            .checked=${group.enforce_uniform_mode || false}
-            @toggle-changed=${(e: CustomEvent) => {
-              this._updateGroup(idx, "enforce_uniform_mode", e.detail as boolean);
+  private _renderDialog(group: CompressorGroup, idx: number) {
+    const l = this.hass.language;
+    const label = this._groupLabel(group, idx);
+    return html`<rs-edit-dialog
+      open
+      icon="mdi:hvac"
+      .heading=${label}
+      @rs-dialog-closed=${() => (this._editId = null)}
+    >
+      <div class="dialog-body">
+        ${this._renderProblem(group)}
+        <section class="group">
+          <ha-textfield
+            .value=${group.name}
+            .label=${localize("compressor.group_name", l)}
+            @change=${(e: Event) => {
+              const v = (e.target as HTMLInputElement).value;
+              this._updateGroup(idx, "name", v);
             }}
-          ></rs-toggle-row>
-          <div class="field-hint">${localize("compressor.enforce_uniform_mode_hint", l)}</div>
-        </div>
+          ></ha-textfield>
+        </section>
 
-        ${
-          group.master_entity || group.enforce_uniform_mode
-            ? html`
-                <div class="field-row">
+        <section class="group">
+          <h3 class="group-title">
+            ${localize("compressor.members", l)}
+            <rs-info-icon .text=${localize("compressor.members_hint", l)}></rs-info-icon>
+          </h3>
+          ${
+            group.members.length > 0
+              ? html`<div class="members">
+                  ${group.members.map((eid) => this._renderMember(eid, idx))}
+                </div>`
+              : nothing
+          }
+          <ha-entity-picker
+            .hass=${this.hass}
+            .value=${""}
+            .includeDomains=${["climate"]}
+            .entityFilter=${this._memberFilter}
+            @value-changed=${(e: CustomEvent) => {
+              const v = (e.detail?.value as string) ?? "";
+              if (!v) return;
+              const updated = [...this.compressorGroups];
+              updated[idx] = { ...updated[idx], members: [...updated[idx].members, v] };
+              this._fireGroups(updated);
+              const picker = e.target as HTMLElement & { value?: string };
+              if (picker) picker.value = "";
+            }}
+          ></ha-entity-picker>
+        </section>
+
+        <section class="group">
+          <h3 class="group-title">${localize("compressor.section_protection", l)}</h3>
+          <div>
+            ${numberRow({
+              hass: this.hass,
+              label: localize("compressor.min_run", l),
+              info: localize("compressor.min_run_hint", l),
+              unit: localize("compressor.min_run_suffix", l),
+              min: 1,
+              max: 60,
+              value: group.min_run_minutes,
+              onChange: (v) => this._updateGroup(idx, "min_run_minutes", v),
+            })}
+            ${numberRow({
+              hass: this.hass,
+              label: localize("compressor.min_off", l),
+              info: localize("compressor.min_off_hint", l),
+              unit: localize("compressor.min_off_suffix", l),
+              min: 1,
+              max: 30,
+              value: group.min_off_minutes,
+              onChange: (v) => this._updateGroup(idx, "min_off_minutes", v),
+            })}
+          </div>
+        </section>
+
+        <section class="group">
+          <h3 class="group-title">
+            ${localize("compressor.master_entity", l)}
+            <rs-info-icon .text=${localize("compressor.master_entity_hint", l)}></rs-info-icon>
+          </h3>
+          <ha-entity-picker
+            .hass=${this.hass}
+            .value=${group.master_entity || ""}
+            .includeDomains=${MASTER_DOMAINS}
+            .entityFilter=${this._masterFilter}
+            @value-changed=${(e: CustomEvent) => {
+              this._updateGroup(idx, "master_entity", (e.detail?.value as string) ?? "");
+            }}
+          ></ha-entity-picker>
+          ${group.master_entity || group.action_script ? this._renderMasterOptions(group, idx) : nothing}
+        </section>
+
+        ${this._renderRelease(group)}
+
+        <section class="group">
+          <h3 class="group-title">${localize("compressor.section_more", l)}</h3>
+          <rs-list-row
+            switch
+            wrap
+            .heading=${localize("compressor.enforce_uniform_mode", l)}
+            .checked=${group.enforce_uniform_mode || false}
+            @toggle-changed=${(e: CustomEvent<boolean>) => {
+              this._updateGroup(idx, "enforce_uniform_mode", e.detail);
+            }}
+          >
+            <rs-info-icon
+              slot="end"
+              .text=${localize("compressor.enforce_uniform_mode_hint", l)}
+            ></rs-info-icon>
+          </rs-list-row>
+          ${
+            group.master_entity || group.enforce_uniform_mode
+              ? html`<rs-field .info=${localize("compressor.conflict_resolution_hint", l)}>
                   <ha-select
                     .label=${localize("compressor.conflict_resolution", l)}
                     .value=${group.conflict_resolution || "heating_priority"}
@@ -260,10 +313,7 @@ export class RsSettingsCompressor extends LitElement {
                         value: "cooling_priority",
                         label: localize("compressor.conflict_cooling_priority", l),
                       },
-                      {
-                        value: "majority",
-                        label: localize("compressor.conflict_majority", l),
-                      },
+                      { value: "majority", label: localize("compressor.conflict_majority", l) },
                       {
                         value: "outdoor_temp",
                         label: localize("compressor.conflict_outdoor_temp", l),
@@ -275,101 +325,207 @@ export class RsSettingsCompressor extends LitElement {
                     }}
                     @closed=${(e: Event) => e.stopPropagation()}
                     fixedMenuPosition
-                    style="width: 100%;"
-                  >
-                  </ha-select>
-                  <div class="field-hint">
-                    ${localize("compressor.conflict_resolution_hint", l)}
-                  </div>
-                </div>
-              `
-            : nothing
-        }
-        ${this._renderRelease(group)}
-
-        <div class="field-row">
-          <ha-entity-picker
-            .hass=${this.hass}
-            .value=${group.action_script || ""}
-            .includeDomains=${["script"]}
-            .label=${localize("compressor.action_script", l)}
-            @value-changed=${(e: CustomEvent) => {
-              this._updateGroup(idx, "action_script", (e.detail?.value as string) ?? "");
-            }}
-          ></ha-entity-picker>
-          <div class="field-hint">${localize("compressor.action_script_hint", l)}</div>
-        </div>
+                  ></ha-select>
+                </rs-field>`
+              : nothing
+          }
+          <rs-field .info=${localize("compressor.action_script_hint", l)}>
+            <ha-entity-picker
+              .hass=${this.hass}
+              .value=${group.action_script || ""}
+              .includeDomains=${["script"]}
+              .label=${localize("compressor.action_script", l)}
+              @value-changed=${(e: CustomEvent) => {
+                this._updateGroup(idx, "action_script", (e.detail?.value as string) ?? "");
+              }}
+            ></ha-entity-picker>
+          </rs-field>
+        </section>
 
         <div class="delete-row">
           <rs-confirm-button
-            .label=${localize("compressor.delete", l)}
-            .confirmMessage=${localize("compressor.delete_confirm", l).replace(
-              "{name}",
-              group.name || `#${idx + 1}`,
-            )}
             destructive
+            icon="mdi:delete-outline"
+            .label=${localize("compressor.delete", l)}
+            .accessibleLabel=${`${localize("compressor.delete", l)}: ${label}`}
+            .confirmMessage=${localize("compressor.delete_confirm", l).replace("{name}", label)}
             @confirmed=${() => {
-              this._fire(this.compressorGroups.filter((_, i) => i !== idx));
+              this._editId = null;
+              this._fireGroups(this.compressorGroups.filter((_, i) => i !== idx));
             }}
           ></rs-confirm-button>
         </div>
       </div>
-    `;
+    </rs-edit-dialog>`;
   }
 
-  /** Boiler release settings live in the heating tab; show where and whether it is on. */
-  private _renderRelease(group: CompressorGroup) {
+  /** Rooms needed, start delay and run-on; setpoints and how it switches off for a thermostat. */
+  private _renderMasterOptions(group: CompressorGroup, idx: number) {
     const l = this.hass.language;
-    const status = this.releaseStatus[group.id];
+    const thermostat = group.master_entity.startsWith("climate.");
+    const setpoints = group.on_temperature != null;
     return html`
-      <div class="section-label">${localize("compressor.release_title", l)}</div>
-      <div class="release-status ${status?.on ? "on" : ""}">
-        <ha-icon
-          icon=${group.release_entity ? "mdi:water-boiler" : "mdi:water-boiler-off"}
-        ></ha-icon>
+      <div>
+        ${numberRow({
+          hass: this.hass,
+          label: localize("compressor.min_rooms", l),
+          info: localize("compressor.min_rooms_hint", l),
+          min: 1,
+          max: 50,
+          value: group.min_rooms ?? 1,
+          onChange: (v) => this._updateGroup(idx, "min_rooms", v),
+        })}
+        ${numberRow({
+          hass: this.hass,
+          label: localize("compressor.start_delay", l),
+          info: localize("compressor.start_delay_hint", l),
+          unit: "s",
+          min: 0,
+          max: 3600,
+          step: 30,
+          value: group.start_delay_seconds ?? 0,
+          onChange: (v) => this._updateGroup(idx, "start_delay_seconds", v),
+        })}
+        ${numberRow({
+          hass: this.hass,
+          label: localize("compressor.run_on", l),
+          info: localize("compressor.run_on_hint", l),
+          unit: "s",
+          min: 0,
+          max: 3600,
+          step: 30,
+          value: group.run_on_seconds ?? 0,
+          onChange: (v) => this._updateGroup(idx, "run_on_seconds", v),
+        })}
         ${
-          group.release_entity
-            ? html`${localize(status?.on ? "compressor.release_on" : "compressor.release_off", l)} ·
-              ${group.release_entity}`
-            : localize("compressor.release_moved", l)
+          thermostat
+            ? html`
+                <rs-list-row
+                  switch
+                  wrap
+                  .heading=${localize("compressor.setpoints", l)}
+                  .checked=${setpoints}
+                  @toggle-changed=${(e: CustomEvent<boolean>) => this._setSetpoints(group, idx, e.detail)}
+                >
+                  <rs-info-icon
+                    slot="end"
+                    .text=${localize("compressor.setpoints_hint", l)}
+                  ></rs-info-icon>
+                </rs-list-row>
+                ${
+                  setpoints
+                    ? html`
+                        ${numberRow({
+                          hass: this.hass,
+                          kind: "temperature",
+                          label: localize("compressor.on_temperature", l),
+                          info: localize("compressor.on_temperature_hint", l),
+                          min: 5,
+                          max: 90,
+                          value: group.on_temperature ?? 60,
+                          onChange: (v) => this._updateGroup(idx, "on_temperature", v),
+                        })}
+                        ${numberRow({
+                          hass: this.hass,
+                          kind: "temperature",
+                          label: localize("compressor.off_temperature", l),
+                          info: localize("compressor.off_temperature_hint", l),
+                          min: 5,
+                          max: 90,
+                          value: group.off_temperature ?? 5,
+                          onChange: (v) => this._updateGroup(idx, "off_temperature", v),
+                        })}
+                      `
+                    : nothing
+                }
+              `
+            : nothing
         }
-        <a class="heating-link" href="/roommind/heating" @click=${this._goHeating}
-          >${localize("compressor.release_open_tab", l)}</a
-        >
       </div>
+      ${
+        thermostat && setpoints
+          ? html`<rs-field
+              .label=${localize("compressor.off_mode", l)}
+              .info=${localize("compressor.off_mode_hint", l)}
+            >
+              <rs-segmented
+                wrap
+                .label=${localize("compressor.off_mode", l)}
+                .options=${[
+                  { value: "off", label: localize("compressor.off_mode_off", l) },
+                  { value: "temperature", label: localize("compressor.off_mode_temperature", l) },
+                ]}
+                .value=${group.off_mode ?? "off"}
+                @value-changed=${(e: CustomEvent<{ value: string }>) => {
+                  if (e.detail.value)
+                    this._updateGroup(idx, "off_mode", e.detail.value as MasterOffMode);
+                }}
+              ></rs-segmented>
+            </rs-field>`
+          : nothing
+      }
     `;
   }
 
-  private _goHeating = (e: Event) => {
-    e.preventDefault();
-    history.replaceState(null, "", "/roommind/heating");
-    window.dispatchEvent(new Event("location-changed"));
-  };
+  /** Setpoints on: start from the thermostat's own setpoint and lowest value; off: mode only. */
+  private _setSetpoints(group: CompressorGroup, idx: number, on: boolean) {
+    const updated = [...this.compressorGroups];
+    if (!on) {
+      updated[idx] = { ...group, on_temperature: null, off_temperature: null, off_mode: "off" };
+    } else {
+      const attrs = this.hass.states[group.master_entity]?.attributes ?? {};
+      const inRange = (v: unknown, fallback: number) => {
+        const c = typeof v === "number" ? toCelsius(v, this.hass) : NaN;
+        return c >= 5 && c <= 90 ? Math.round(c * 2) / 2 : fallback;
+      };
+      updated[idx] = {
+        ...group,
+        on_temperature: inRange(attrs.temperature, 60),
+        off_temperature: inRange(attrs.min_temp, 5),
+      };
+    }
+    this._fireGroups(updated);
+  }
 
   private _renderMember(entityId: string, groupIdx: number) {
+    const l = this.hass.language;
     const state = this.hass.states[entityId];
-    const missing = !state;
     const name = (state?.attributes?.friendly_name as string) || entityId;
     const areaId = this.hass.entities[entityId]?.area_id;
     const areaName = areaId ? this.hass.areas[areaId]?.name : undefined;
     return html`
-      <div class="member-row">
-        <span class="member-name ${missing ? "member-missing" : ""}"
-          >${name}${areaName ? html`<span class="member-area">(${areaName})</span>` : nothing}</span
-        >
-        <ha-icon-button
-          .path=${"M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"}
+      <rs-list-row
+        icon=${(state?.attributes?.icon as string) || "mdi:air-conditioner"}
+        .heading=${name}
+        .secondary=${state ? (areaName ?? "") : localize("detail.devices.unavailable", l)}
+      >
+        <rs-icon-button
+          slot="end"
+          icon="mdi:close"
+          .label=${localize("common.remove_named", l, { name })}
           @click=${() => {
             const updated = [...this.compressorGroups];
             updated[groupIdx] = {
               ...updated[groupIdx],
               members: updated[groupIdx].members.filter((m) => m !== entityId),
             };
-            this._fire(updated);
+            this._fireGroups(updated);
           }}
-        ></ha-icon-button>
-      </div>
+        ></rs-icon-button>
+      </rs-list-row>
     `;
+  }
+
+  /** Draft note or validation error at the group, so it is seen where it is fixed. */
+  private _renderProblem(group: CompressorGroup) {
+    const problem = compressorGroupProblem(group, this.compressorGroups);
+    if (!problem) return nothing;
+    const l = this.hass.language;
+    if (problem === "compressor.draft_no_members")
+      return html`<p class="draft-note">${localize(problem, l)}</p>`;
+    return html`<p class="rs-alert" role="alert">
+      ${localize("settings.save_error", l, { error: localize(problem, l) })}
+    </p>`;
   }
 
   private _memberFilter = (entity: { entity_id: string }): boolean => {
@@ -399,14 +555,17 @@ export class RsSettingsCompressor extends LitElement {
   ) {
     const updated = [...this.compressorGroups];
     updated[idx] = { ...updated[idx], [field]: value };
-    this._fire(updated);
+    this._fireGroups(updated);
   }
 
   private _addGroup() {
-    this._fire([
+    const id =
+      self.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    this._editId = id;
+    this._fireGroups([
       ...this.compressorGroups,
       {
-        id: self.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        id,
         name: "",
         members: [],
         min_run_minutes: 15,
@@ -415,18 +574,18 @@ export class RsSettingsCompressor extends LitElement {
         conflict_resolution: "heating_priority" as ConflictResolution,
         action_script: "",
         enforce_uniform_mode: false,
+        min_rooms: 1,
+        start_delay_seconds: 0,
+        run_on_seconds: 0,
+        on_temperature: null,
+        off_temperature: null,
+        off_mode: "off",
       },
     ]);
   }
 
-  private _fire(groups: CompressorGroup[]) {
-    this.dispatchEvent(
-      new CustomEvent("setting-changed", {
-        detail: { key: "compressorGroups", value: groups },
-        bubbles: true,
-        composed: true,
-      }),
-    );
+  private _fireGroups(groups: CompressorGroup[]) {
+    this._fire("compressorGroups", groups);
   }
 }
 

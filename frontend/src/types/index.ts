@@ -3,6 +3,7 @@
  */
 
 export type ClimateMode = "auto" | "heat_only" | "cool_only";
+export type OverrideDurationMode = "schedule" | "minutes" | "permanent";
 
 export type RoomMode = "idle" | "heating" | "cooling";
 
@@ -21,6 +22,14 @@ export interface ScheduleEntry {
 export interface CoverScheduleEntry {
   entity_id: string;
   mode?: "force" | "gate";
+}
+
+/** What RoomMind makes of a room's sun sensor (#303). */
+export interface SolarSensorLive {
+  kind: "irradiance" | "illuminance" | "percent" | null;
+  /** learning: scale not known yet (weather model in use); unavailable: weather model meanwhile. */
+  state: "learning" | "active" | "unavailable" | "unsupported";
+  position: "inside" | "outside" | null;
 }
 
 export interface RoomLiveData {
@@ -50,10 +59,41 @@ export interface RoomLiveData {
   mpc_active: boolean;
   presence_away: boolean;
   occupancy_vacant?: boolean;
+  /** Air quality readings (#267), null without sensor or reading. */
+  co2?: number | null;
+  voc?: number | null;
+  air_quality_bad?: boolean;
+  air_quality_reason?: "co2" | "voc" | null;
+  /** RoomMind runs the room's ventilation entity for bad air. */
+  ventilation_active?: boolean;
+  /** Past the room's humidity limits (#518, #526), with hysteresis. */
+  humidity_high?: boolean;
+  humidity_low?: boolean;
+  /** Too humid and the outdoor air dries: the room wants its ventilation for humidity. */
+  humidity_ventilate?: boolean;
+  /** Too humid, but the outdoor air is not drier: no ventilation for humidity. */
+  humidity_vent_blocked?: boolean;
+  /** RoomMind runs the room's dehumidifier / humidifier. */
+  dehumidifier_active?: boolean;
+  /** An AC runs in dry for the too humid room (#440). */
+  ac_dry_active?: boolean;
+  humidifier_active?: boolean;
+  /** Sun sensor (#303); null without one. */
+  solar_sensor?: SolarSensorLive | null;
+  /** RoomMind runs the room fan while the room heats or cools (#266). */
+  room_fan_active?: boolean;
   mold_risk_level: "ok" | "warning" | "critical";
   mold_surface_rh: number | null;
   mold_surface_temp: number | null;
   mold_prevention_active: boolean;
+  /** Applied electricity price shift per side (K), 0 when none. */
+  price_shift_heat?: number;
+  price_shift_cool?: number;
+  price_level?: "cheap" | "normal" | "expensive" | null;
+  /** Stricter target a running pre-heat (pre-cool) aims at and when it starts (Unix s). */
+  preheat?: { mode: "heating" | "cooling"; target: number; at: number } | null;
+  /** Devices kept on at their setback target while the room is idle; `until` = earliest switch-off (Unix s). */
+  setback?: { devices: string[]; until: number | null } | null;
   mold_prevention_delta: number;
   blind_position: number | null;
   cover_auto_paused: boolean;
@@ -63,14 +103,22 @@ export interface RoomLiveData {
   active_cover_schedule_index: number;
   active_heat_sources: string | null;
   learning_paused_reason: "outdoor_unavailable" | null;
+  /** Model updates so far (one per ~3 min of learning). */
+  n_observations?: number;
+  /** `n_observations` when "learn faster" was last used, null if never (counts the fade). */
+  boost_applied_at?: number | null;
   compressor_protection_active: boolean;
-  compressor_protection_reason: "min_off" | "min_run" | null;
+  compressor_protection_reason: "min_off" | "min_run" | "uniform_mode" | null;
+  /** While its "All in the same mode" group holds the room: the way the group runs or turns to. */
+  uniform_group_mode?: "heat" | "cool" | null;
   compressor_protection_until: number | null;
   coil_dry_active: boolean;
   coil_dry_phase: "drain" | "blow" | null;
   coil_dry_until: number | null;
   coil_dry_entities: string[];
   schedule_temp_warnings: ScheduleTempWarning[];
+  /** Last 6 h of room temperature, `[unix_ts, temp, target]`, oldest first (dashboard cards). */
+  recent_temps?: [number, number | null, number | null][];
 }
 
 /** A schedule block temperature the backend discarded as implausible (#395). */
@@ -100,7 +148,8 @@ export interface DeviceConfig {
   coil_dry_fan_mode?: string; // "" = inherit global, "__keep__" = keep current
   valve_opening_entity?: string; // number entity for direct valve opening degree (0-100%)
   valve_closing_entity?: string; // number entity for direct valve closing degree (0-100%)
-  valve_closing_mode?: "closing_degree" | "idle_opening"; // idle_opening: the second entity is the opening while idle (SONOFF TRV-ZBT)
+  valve_closing_mode?: "closing_degree" | "idle_opening" | "single"; // idle_opening: the second entity is the opening while idle (SONOFF TRV-ZBT); single: no second entity (Bosch BTH-RA)
+  valve_thermostat_off?: boolean; // the TRV stays off while RoomMind holds its valve (Shelly TRV BLE takes a position only while off)
 }
 
 export type ConflictResolution =
@@ -122,6 +171,16 @@ export interface CompressorGroup {
   conflict_resolution: ConflictResolution;
   action_script: string;
   enforce_uniform_mode: boolean;
+  /** The main device runs only while at least this many member rooms want its action. */
+  min_rooms?: number;
+  /** Seconds a wanted switch must hold before the main device follows: on, off. */
+  start_delay_seconds?: number;
+  run_on_seconds?: number;
+  /** Climate main device: setpoint when heating and when off (its own unit), null = mode only. */
+  on_temperature?: number | null;
+  off_temperature?: number | null;
+  /** "off": switch the thermostat off, "temperature": keep its heat mode at the off temperature. */
+  off_mode?: MasterOffMode;
   /** Boiler release (input_boolean/switch), e.g. for an oil burner. */
   release_entity?: string;
   release_min_demand?: number;
@@ -160,6 +219,13 @@ export interface CompressorReleaseStatus {
   dhw_on?: boolean | null;
 }
 
+export type RoomFanMode = "heat" | "cool" | "both";
+
+/** What a room does when nobody is home: eco, devices off, or its own away level. */
+export type PresenceAwayAction = "eco" | "off" | "away";
+
+export type MasterOffMode = "off" | "temperature";
+
 export interface RoomConfig {
   area_id: string;
   thermostats: string[];
@@ -170,7 +236,30 @@ export interface RoomConfig {
   occupancy_sensors?: string[];
   occupancy_eco_enabled?: boolean;
   occupancy_eco_delay?: number;
+  co2_sensor?: string;
+  /** ppm; good again below 80 % of it. */
+  co2_threshold?: number;
+  voc_sensor?: string;
+  /** In the VOC sensor's unit; null = shown, not judged. */
+  voc_threshold?: number | null;
+  /** fan.*, switch.* or input_boolean.* RoomMind switches on for bad air. */
+  ventilation_entity?: string;
+  /** % RH; null = not regulated. Too humid from max on, too dry from min on (#518, #526). */
+  humidity_max?: number | null;
+  humidity_min?: number | null;
+  /** humidifier.*, switch.* or input_boolean.* RoomMind runs past the limits. */
+  dehumidifier_entity?: string;
+  humidifier_entity?: string;
+  /** Sunlight on the room: W/m², lx or % (#303). */
+  solar_sensor?: string;
+  /** fan.*, switch.* or input_boolean.* RoomMind runs while the room heats or cools (#266). */
+  room_fan_entity?: string;
+  room_fan_mode?: RoomFanMode;
+  /** An AC with `dry` may dry the room past humidity_max (#440); missing = on. */
+  ac_dry_enabled?: boolean;
   preheat_enabled?: boolean;
+  /** K the schedule target may move with the electricity price, 0 = off. */
+  price_shift?: number;
   follow_device_setpoint?: boolean;
   window_sensors: string[];
   window_open_delay: number;
@@ -184,6 +273,9 @@ export interface RoomConfig {
   comfort_cool: number;
   eco_heat: number;
   eco_cool: number;
+  /** Levels while nobody is home with presence_away_action "away"; unset or null = eco. */
+  away_heat?: number | null;
+  away_cool?: number | null;
   override_heat?: number | null;
   override_cool?: number | null;
   override_until?: number | null;
@@ -210,20 +302,37 @@ export interface RoomConfig {
   ignore_presence?: boolean;
   show_thermostat?: boolean;
   thermostat_writes_schedule?: boolean;
-  /** Heat target while everyone is away (°C); null = eco. */
-  away_heat?: number | null;
   is_outdoor?: boolean;
   valve_protection_exclude?: string[];
   heat_source_orchestration?: boolean;
   heat_source_primary_delta?: number;
   heat_source_outdoor_threshold?: number;
   heat_source_ac_min_outdoor?: number;
+  /** Orchestration: expensive electricity prefers the primary source, cheap the AC. */
+  heat_source_price_aware?: boolean;
   climate_control_enabled?: boolean;
+  override_duration_mode?: OverrideDurationMode;
+  override_duration_minutes?: number;
+  mold_enabled?: boolean;
+  mold_prevention_intensity?: "" | "light" | "medium" | "strong";
   live?: RoomLiveData;
+}
+
+/** What RoomMind reads from the price source (rooms/list ``price_status``). */
+export interface PriceStatus {
+  entity_id: string;
+  readable: boolean;
+  kind: "forecast" | "history" | "switch" | null;
+  price: number | null;
+  level: "cheap" | "normal" | "expensive" | null;
+  forecast_hours: number;
+  history_hours: number;
+  history_needed: number;
 }
 
 export interface GlobalSettings {
   outdoor_temp_sensor: string;
+  price_entity?: string;
   outdoor_humidity_sensor: string;
   outdoor_cooling_min?: number;
   outdoor_heating_max?: number;
@@ -239,7 +348,7 @@ export interface GlobalSettings {
   vacation_until?: number | null;
   presence_enabled?: boolean;
   presence_persons?: string[];
-  presence_away_action?: "eco" | "off";
+  presence_away_action?: PresenceAwayAction;
   presence_clears_override?: boolean;
   presence_preheat?: boolean;
   presence_preheat_minutes?: number;
@@ -248,6 +357,7 @@ export interface GlobalSettings {
   presence_trip_km?: number;
   presence_trip_vacation?: boolean;
   presence_home_zones?: Record<string, string[]>;
+  presence_ends_override?: boolean;
   schedule_off_action?: "eco" | "off";
   valve_protection_enabled?: boolean;
   valve_protection_interval_days?: number;
@@ -271,6 +381,7 @@ export interface GlobalSettings {
   compressor_groups?: CompressorGroup[];
   room_order?: string[];
   group_by_floor?: boolean;
+  floor_order?: string[];
   boost_applied_at?: Record<string, number>;
 }
 
@@ -289,8 +400,14 @@ export interface HomeAssistant {
   entities: Record<string, HassEntityRegistryEntry>;
   devices: Record<string, HassDeviceRegistryEntry>;
   language: string;
-  config: { unit_system: { temperature: string } };
+  config: { unit_system: { temperature: string }; time_zone?: string };
+  user?: { is_admin: boolean; name?: string };
   connection?: HassConnection;
+  /** Translated state as Home Assistant shows it (e.g. "Heizen"); missing in old releases. */
+  formatEntityState?: (stateObj: HassEntity) => string;
+  formatEntityAttributeValue?: (stateObj: HassEntity, attribute: string, value?: unknown) => string;
+  /** HA's own light/dark choice (may differ from the OS). */
+  themes?: { darkMode?: boolean };
 }
 
 export interface HassArea {
@@ -298,6 +415,7 @@ export interface HassArea {
   name: string;
   picture: string | null;
   floor_id: string | null;
+  icon?: string | null;
 }
 
 export interface HassFloor {
@@ -316,12 +434,15 @@ export interface HassEntityRegistryEntry {
 export interface HassDeviceRegistryEntry {
   id: string;
   area_id: string | null;
+  name?: string | null;
+  name_by_user?: string | null;
 }
 
 export interface HassEntity {
   entity_id: string;
   state: string;
   attributes: Record<string, unknown>;
+  last_updated?: string;
 }
 
 export interface AnalyticsDataPoint {
@@ -338,6 +459,23 @@ export interface AnalyticsDataPoint {
   cover_reason?: string;
   device_setpoint?: number | null;
   humidity?: number | null;
+  /** Room CO2 in ppm (#267). */
+  co2?: number | null;
+  heat_target?: number | null;
+  cool_target?: number | null;
+  /** What set the target: "" schedule, else a TargetReason. */
+  target_reason?: string;
+  mold_boost?: number | null;
+  price?: number | null;
+  price_level?: string;
+  /** Heat-side shift the electricity price applied (cool side moves the other way). */
+  price_shift?: number | null;
+}
+
+export interface RunOvershoot {
+  runs: number;
+  mean: number;
+  max: number;
 }
 
 export interface AnalyticsStats {
@@ -347,11 +485,22 @@ export interface AnalyticsStats {
   window_hours: number;
   heating_starts: number;
   cooling_starts: number;
+  /** How far past the target the room went after the runs, null without runs. */
+  heat_overshoot?: RunOvershoot | null;
+  /** Run hours by price level, null without a price source. */
+  price?: {
+    heating_hours: Partial<Record<"cheap" | "normal" | "expensive", number>>;
+    cooling_hours: Partial<Record<"cheap" | "normal" | "expensive", number>>;
+    shifted_hours: number;
+  } | null;
+  cool_overshoot?: RunOvershoot | null;
   comfort: {
     below_pct: number;
     within_pct: number;
     above_pct: number;
     mean_deviation: number;
+    /** Mean distance while off target, null when the room never was. */
+    miss_deviation: number | null;
   } | null;
 }
 
@@ -361,13 +510,28 @@ export interface RhythmDay {
   cool: Array<number | null>;
   window: Array<number | null>;
   deviation: Array<number | null>;
+  /** Share of the judged time too cold / too warm, same tolerance as the period figures. */
+  below: Array<number | null>;
+  above: Array<number | null>;
   temp: Array<number | null>;
   humidity: Array<number | null>;
   outdoor: Array<number | null>;
+  /** The day's judged share on target, null without judged samples. */
+  within: number | null;
 }
 
 export interface AnalyticsRhythm {
   days: RhythmDay[];
+}
+
+export interface ModelDay {
+  /** Local date, YYYY-MM-DD. */
+  date: string;
+  confidence: number;
+  mpc_active: boolean;
+  /** Mean absolute error of the ~3-min forecast that day (K), null without measurements. */
+  error: number | null;
+  error_steps: number;
 }
 
 export interface AnalyticsData {
@@ -376,8 +540,12 @@ export interface AnalyticsData {
   forecast?: AnalyticsDataPoint[];
   stats?: AnalyticsStats;
   rhythm?: AnalyticsRhythm | null;
+  /** Unit of the price source (ct/kWh, EUR/kWh, ...), empty for a switch or none. */
+  price_unit?: string;
   model: {
     confidence: number;
+    /** One entry per local day, oldest first. */
+    daily_history?: ModelDay[];
     model: {
       C: number;
       U: number;
@@ -389,6 +557,8 @@ export interface AnalyticsData {
     };
     n_samples: number;
     n_observations: number;
+    /** Unix time of the model's last learning step, null before the first or from an older store */
+    last_update_at?: number | null;
     n_heating: number;
     n_cooling: number;
     applicable_modes: string[];
@@ -397,9 +567,34 @@ export interface AnalyticsData {
     prediction_std_idle: number;
     prediction_std_heating: number;
     has_occupancy_sensors: boolean;
+    /** Sun / occupancy were in the data (variance below its start), else the gain is the start guess */
+    solar_learned?: boolean;
+    occupancy_learned?: boolean;
     solar_gain_now?: number;
     solar_gain_today_max?: number;
+    /** Radiator rooms: rise a regular run's stored heat gives after the stop (°C), its decay time */
+    afterglow_k?: number;
+    afterglow_minutes?: number;
+    afterglow_learned?: boolean;
+    /** The model one hour ahead on this range (backend model_backtest), null without a model. */
+    backtest?: ModelBacktest | null;
   };
+}
+
+export interface BacktestFigures {
+  /** Hours (overlapping, one per recorded point) that went into the figure. */
+  n: number;
+  /** Mean absolute deviation after the horizon (°C), null below the minimum of hours. */
+  mae: number | null;
+  /** Mean signed deviation: model minus measured, negative = room warmer than the model says. */
+  bias: number | null;
+}
+
+export interface ModelBacktest {
+  horizon_minutes: number;
+  idle: BacktestFigures;
+  /** Hours with heating or cooling. */
+  active: BacktestFigures;
 }
 
 export type TimeRange = "12h" | "24h" | "2d" | "7d" | "14d" | "30d" | "90d";

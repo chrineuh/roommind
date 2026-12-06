@@ -1,13 +1,16 @@
 /**
  * rs-settings-mold – Mold risk detection & prevention settings.
  */
-import { html, nothing } from "lit";
+import { html, css, nothing } from "lit";
 import { customElement, property } from "lit/decorators.js";
 import { RsSettingsBase } from "./rs-settings-base";
 import type { HomeAssistant } from "../../types";
 import { localize } from "../../utils/localize";
-import { getSelectValue } from "../../utils/events";
-import { tempUnit, toDisplayDelta } from "../../utils/temperature";
+import { MOLD_INTENSITIES, moldIntensityLabel } from "../../utils/mold";
+import "../shared/rs-segmented";
+import "../shared/rs-info-icon";
+import "../shared/rs-field";
+import { numberRow } from "../shared/number-row";
 
 // DIN 4108-2 temperature factor f_Rsi of the coldest spot (corner, window reveal) per insulation level.
 const INSULATION_LEVELS = [
@@ -31,145 +34,78 @@ export class RsSettingsMold extends RsSettingsBase {
     const l = this.hass.language;
 
     return html`
-      <!-- Detection section -->
       <div class="settings-section first">
-        <div class="toggle-row">
-          <div class="toggle-text">
-            <span class="toggle-label">
-              <ha-icon
-                icon="mdi:bell-alert"
-                style="--mdc-icon-size: 18px; vertical-align: middle; margin-right: 4px"
-              ></ha-icon>
-              ${localize("mold.detection", l)}
-            </span>
-            <span class="toggle-hint">${localize("mold.detection_desc", l)}</span>
-          </div>
-          <ha-switch
-            .checked=${this.moldDetectionEnabled}
-            @change=${(e: Event) =>
-              this._fire("moldDetectionEnabled", (e.target as HTMLInputElement).checked)}
-          ></ha-switch>
-        </div>
+        <rs-list-row
+          switch
+          wrap
+          .heading=${localize("mold.detection", l)}
+          .checked=${this.moldDetectionEnabled}
+          @toggle-changed=${(e: CustomEvent<boolean>) => this._fire("moldDetectionEnabled", e.detail)}
+        >
+          <rs-info-icon slot="end" .text=${localize("mold.detection_desc", l)}></rs-info-icon>
+        </rs-list-row>
         ${
           this.moldDetectionEnabled
             ? html`
-                <div class="threshold-grid" style="margin-top: 12px">
-                  <div class="threshold-field">
-                    <ha-textfield
-                      .value=${String(this.moldHumidityThreshold)}
-                      .label=${localize("mold.threshold", l)}
-                      .suffix=${"%"}
-                      type="number"
-                      step="1"
-                      min="50"
-                      max="90"
-                      @change=${(e: Event) => {
-                        const v = parseFloat((e.target as HTMLInputElement).value);
-                        if (!isNaN(v) && v >= 50 && v <= 90) this._fire("moldHumidityThreshold", v);
-                      }}
-                    ></ha-textfield>
-                    <span class="field-hint">${localize("mold.threshold_hint", l)}</span>
-                  </div>
-                  <div class="threshold-field">
-                    <ha-textfield
-                      .value=${String(this.moldSustainedMinutes)}
-                      .label=${localize("mold.sustained", l)}
-                      .suffix=${"min"}
-                      type="number"
-                      step="5"
-                      min="5"
-                      max="120"
-                      @change=${(e: Event) => {
-                        const v = parseInt((e.target as HTMLInputElement).value, 10);
-                        if (!isNaN(v) && v >= 5 && v <= 120) this._fire("moldSustainedMinutes", v);
-                      }}
-                    ></ha-textfield>
-                    <span class="field-hint">${localize("mold.sustained_hint", l)}</span>
-                  </div>
-                </div>
+                ${numberRow({
+                  hass: this.hass,
+                  label: localize("mold.threshold", l),
+                  info: localize("mold.threshold_hint", l),
+                  unit: "%",
+                  min: 50,
+                  max: 90,
+                  value: this.moldHumidityThreshold,
+                  onChange: (v) => this._fire("moldHumidityThreshold", v),
+                })}
+                ${numberRow({
+                  hass: this.hass,
+                  label: localize("mold.sustained", l),
+                  info: localize("mold.sustained_hint", l),
+                  unit: "min",
+                  min: 5,
+                  max: 120,
+                  value: this.moldSustainedMinutes,
+                  onChange: (v) => this._fire("moldSustainedMinutes", v),
+                })}
               `
             : nothing
         }
       </div>
 
-      <!-- Prevention section -->
       <div class="settings-section">
-        <div class="toggle-row">
-          <div class="toggle-text">
-            <span class="toggle-label">
-              <ha-icon
-                icon="mdi:shield-check"
-                style="--mdc-icon-size: 18px; vertical-align: middle; margin-right: 4px"
-              ></ha-icon>
-              ${localize("mold.prevention", l)}
-            </span>
-            <span class="toggle-hint">${localize("mold.prevention_desc", l)}</span>
-          </div>
-          <ha-switch
-            .checked=${this.moldPreventionEnabled}
-            @change=${(e: Event) =>
-              this._fire("moldPreventionEnabled", (e.target as HTMLInputElement).checked)}
-          ></ha-switch>
-        </div>
+        <rs-list-row
+          switch
+          wrap
+          .heading=${localize("mold.prevention", l)}
+          .checked=${this.moldPreventionEnabled}
+          @toggle-changed=${(e: CustomEvent<boolean>) =>
+            this._fire("moldPreventionEnabled", e.detail)}
+        >
+          <rs-info-icon slot="end" .text=${localize("mold.prevention_desc", l)}></rs-info-icon>
+        </rs-list-row>
         ${
           this.moldPreventionEnabled
             ? html`
-                <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 4px;">
-                  <ha-select
-                    style="width: 100%;"
-                    .value=${this.moldPreventionIntensity}
+                <div class="sub">
+                  <rs-field
                     .label=${localize("mold.intensity", l)}
-                    .options=${[
-                      {
-                        value: "light",
-                        label: localize("mold.intensity_light", l, {
-                          delta: String(toDisplayDelta(1, this.hass)),
-                          unit: tempUnit(this.hass),
-                        }),
-                      },
-                      {
-                        value: "medium",
-                        label: localize("mold.intensity_medium", l, {
-                          delta: String(toDisplayDelta(2, this.hass)),
-                          unit: tempUnit(this.hass),
-                        }),
-                      },
-                      {
-                        value: "strong",
-                        label: localize("mold.intensity_strong", l, {
-                          delta: String(toDisplayDelta(3, this.hass)),
-                          unit: tempUnit(this.hass),
-                        }),
-                      },
-                    ]}
-                    fixedMenuPosition
-                    @selected=${(e: Event) => {
-                      const v = getSelectValue(e) as "light" | "medium" | "strong";
-                      if (v && v !== this.moldPreventionIntensity)
-                        this._fire("moldPreventionIntensity", v);
-                    }}
-                    @closed=${(e: Event) => e.stopPropagation()}
+                    .info=${localize("mold.intensity_hint", l)}
                   >
-                    <ha-list-item value="light"
-                      >${localize("mold.intensity_light", l, {
-                        delta: String(toDisplayDelta(1, this.hass)),
-                        unit: tempUnit(this.hass),
-                      })}</ha-list-item
-                    >
-                    <ha-list-item value="medium"
-                      >${localize("mold.intensity_medium", l, {
-                        delta: String(toDisplayDelta(2, this.hass)),
-                        unit: tempUnit(this.hass),
-                      })}</ha-list-item
-                    >
-                    <ha-list-item value="strong"
-                      >${localize("mold.intensity_strong", l, {
-                        delta: String(toDisplayDelta(3, this.hass)),
-                        unit: tempUnit(this.hass),
-                      })}</ha-list-item
-                    >
-                  </ha-select>
-                  <span class="field-hint">${localize("mold.intensity_hint", l)}</span>
+                    <rs-segmented
+                      wrap
+                      .label=${localize("mold.intensity", l)}
+                      .options=${MOLD_INTENSITIES.map((v) => ({
+                        value: v,
+                        label: moldIntensityLabel(v, this.hass, l),
+                      }))}
+                      .value=${this.moldPreventionIntensity}
+                      @value-changed=${(e: CustomEvent<{ value: string }>) => {
+                        const v = e.detail.value as "light" | "medium" | "strong";
+                        if (v && v !== this.moldPreventionIntensity)
+                          this._fire("moldPreventionIntensity", v);
+                      }}
+                    ></rs-segmented>
+                  </rs-field>
                 </div>
               `
             : nothing
@@ -180,30 +116,25 @@ export class RsSettingsMold extends RsSettingsBase {
         this.moldDetectionEnabled || this.moldPreventionEnabled
           ? html`
               <div class="settings-section">
-                <div style="display: flex; flex-direction: column; gap: 4px;">
-                  <ha-select
-                    style="width: 100%;"
-                    .value=${this._insulationValue()}
+                <div>
+                  <rs-field
                     .label=${localize("mold.insulation", l)}
-                    .options=${INSULATION_LEVELS.map((lvl) => ({
-                      value: String(lvl.f_rsi),
-                      label: localize(lvl.key, l),
-                    }))}
-                    fixedMenuPosition
-                    @selected=${(e: Event) => {
-                      const v = parseFloat(getSelectValue(e));
-                      if (!isNaN(v) && v !== this.moldFRsi) this._fire("moldFRsi", v);
-                    }}
-                    @closed=${(e: Event) => e.stopPropagation()}
+                    .info=${localize("mold.insulation_hint", l)}
                   >
-                    ${INSULATION_LEVELS.map(
-                      (lvl) =>
-                        html`<ha-list-item value=${String(lvl.f_rsi)}
-                          >${localize(lvl.key, l)}</ha-list-item
-                        >`,
-                    )}
-                  </ha-select>
-                  <span class="field-hint">${localize("mold.insulation_hint", l)}</span>
+                    <rs-segmented
+                      wrap
+                      .label=${localize("mold.insulation", l)}
+                      .options=${INSULATION_LEVELS.map((lvl) => ({
+                        value: String(lvl.f_rsi),
+                        label: localize(lvl.key, l),
+                      }))}
+                      .value=${this._insulationValue()}
+                      @value-changed=${(e: CustomEvent<{ value: string }>) => {
+                        const v = parseFloat(e.detail.value);
+                        if (!isNaN(v) && v !== this.moldFRsi) this._fire("moldFRsi", v);
+                      }}
+                    ></rs-segmented>
+                  </rs-field>
                 </div>
               </div>
             `
@@ -219,7 +150,14 @@ export class RsSettingsMold extends RsSettingsBase {
     return String(nearest.f_rsi);
   }
 
-  static styles = [RsSettingsBase.settingsBaseStyles];
+  static styles = [
+    RsSettingsBase.settingsBaseStyles,
+    css`
+      .sub {
+        margin-top: var(--rs-space-3);
+      }
+    `,
+  ];
 }
 
 declare global {

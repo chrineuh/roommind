@@ -10,8 +10,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 
-from .const import DEFAULT_CONTROL_MODE, DOMAIN, VERSION
-from .control.mpc_controller import _active_targets, _last_commands, _now, _sent_at
+from .const import DEFAULT_CONTROL_MODE, DOMAIN, HEATING_SYSTEM_RADIATOR, VERSION
+from .control.mpc_controller import _active_targets, _last_commands, _now, _sent_at, setback_limits
+from .control.residual_heat import residual_tau
 from .utils.history_store import DETAIL_FIELDS
 
 # v2 adds what a simulation needs to rebuild a setup (device capabilities, referenced
@@ -73,6 +74,7 @@ def _build_device_states(hass: HomeAssistant, devices: list[dict]) -> list[dict[
             "valve_opening_entity": dev.get("valve_opening_entity", ""),
             "valve_closing_entity": dev.get("valve_closing_entity", ""),
             "valve_closing_mode": dev.get("valve_closing_mode", "closing_degree"),
+            "valve_thermostat_off": dev.get("valve_thermostat_off", False),
         }
         if state:
             attrs = state.attributes
@@ -207,12 +209,27 @@ def _build_compressor_state(coordinator: Any) -> dict[str, Any]:
         if group_cfg and (group_cfg.master_entity or group_cfg.enforce_uniform_mode):
             entry["master_entity"] = group_cfg.master_entity
             entry["master_action"] = state.master_action
+            entry["desired_action"] = state.desired_action
+            entry["last_mode_action"] = state.last_mode_action
+            if state.switch_wait_action:
+                entry["switch_wait_action"] = state.switch_wait_action
             entry["conflict_resolution"] = group_cfg.conflict_resolution
             entry["enforce_uniform_mode"] = group_cfg.enforce_uniform_mode
             if group_cfg.action_script:
                 entry["action_script"] = group_cfg.action_script
             if state.master_on_since:
                 entry["master_on_for_s"] = round(now - state.master_on_since)
+            entry["min_rooms"] = group_cfg.min_rooms
+            if group_cfg.start_delay_seconds or group_cfg.run_on_seconds:
+                entry["start_delay_s"] = group_cfg.start_delay_seconds
+                entry["run_on_s"] = group_cfg.run_on_seconds
+                pending = cgm.delay_pending(gid)
+                if pending:
+                    entry["delay_pending"] = {"action": pending[0], "left_s": round(pending[1])}
+            if group_cfg.on_temperature is not None or group_cfg.off_temperature is not None:
+                entry["on_temperature"] = group_cfg.on_temperature
+                entry["off_temperature"] = group_cfg.off_temperature
+                entry["off_mode"] = group_cfg.off_mode
         groups[gid] = entry
     return groups
 
@@ -288,14 +305,23 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
 
         # Residual heat state
         if coordinator:
+            # Radiators use the learned size and decay time of their afterglow (as the controller)
+            radiator = config.get("heating_system_type", "") == HEATING_SYSTEM_RADIATOR
+            scale = coordinator._model_manager.get_residual_scale(area_id) if radiator else 1.0
+            tau = coordinator._model_manager.get_residual_tau(area_id) if radiator else None
             live_diag["q_residual"] = round(
                 coordinator._residual_tracker.get_q_residual(
                     area_id,
                     config.get("heating_system_type", ""),
                     coordinator._previous_modes.get(area_id, "idle"),
+                    scale,
+                    tau,
                 ),
                 4,
             )
+            if radiator:
+                live_diag["residual_scale"] = round(scale, 3)
+                live_diag["residual_decay_minutes"] = round(residual_tau("radiator", tau), 1)
             live_diag["q_rebound"] = round(coordinator._rebound_tracker.get_charge(area_id), 4)
 
         # Schedule entity state
@@ -426,6 +452,8 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
         "coil_dry_state": (coordinator._coil_dry_manager.get_state() if coordinator is not None else {}),
         # Live AC sensor offsets {entity: {"heat"|"cool"|"idle": [offset K, readings]}}; settings hold the last save
         "ac_head_offsets": (coordinator._head_offsets.get_state() if coordinator is not None else {}),
+        # Setback values devices take {entity: {"heat"|"cool": value, "unit": HA unit}} (#619)
+        "setback_limits": setback_limits.get_state(),
         "presence": {
             "enabled": settings.get("presence_enabled", False),
             "persons": settings.get("presence_persons", []),

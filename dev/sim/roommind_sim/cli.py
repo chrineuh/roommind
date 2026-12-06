@@ -18,8 +18,8 @@ from . import instance as inst_mod
 from .haconfig import write_ha_config
 from .instance import Instance
 from .paths import DEFAULT_HA_VERSION, REPO_ROOT, SIM_ROOT, roommind_src, simhome_src, source_info, venv_python
-from .scenario import Scenario, ScenarioError, load_scenario
-from .scenario.timespec import format_offset, parse_duration
+from .scenario import Scenario, ScenarioError, load_scenario, load_scenario_dict
+from .scenario.timespec import format_offset, parse_at, parse_duration
 
 READY_TIMEOUT_S = 180
 
@@ -65,7 +65,44 @@ def _scenario_json(scn: Scenario) -> dict[str, Any]:
     return data
 
 
-def _prepare(inst: Instance, scn: Scenario, port: int, recorder: bool, rm_src: Path | None = None) -> None:
+def _cut_to(scn: Scenario, duration: float) -> dict[str, Any]:
+    """Shorten *scn* for ``run --until``: actions after the end go, so do the expectations that need the whole run.
+
+    Invariants stay, checks stay when their ``at`` lies inside the shorter run; metrics and checks at the
+    end were set for the full length. Returns what was cut, for the run's meta.
+    """
+    full = scn.duration
+    tz = scn.location.time_zone
+    kept = {item.index for item in scn.timeline if item.at <= duration}
+    skipped_actions = len(scn.timeline) - len(kept)
+    scn.timeline = [item for item in scn.timeline if item.index in kept]
+    scn.raw["timeline"] = [item for i, item in enumerate(scn.raw.get("timeline") or []) if i in kept]
+
+    def keep(exp: dict[str, Any]) -> bool:
+        if "invariant" in exp:
+            return True
+        return "check" in exp and "at" in exp and parse_at(exp["at"], scn.start, tz) <= duration
+
+    skipped_expectations = sum(not keep(e) for e in scn.expect)
+    scn.expect = [e for e in scn.expect if keep(e)]
+    scn.raw["expect"] = [e for e in scn.raw.get("expect") or [] if keep(e)]
+    scn.duration = duration
+    load_scenario_dict(_scenario_json(scn))  # the shortened scenario must still load in HA
+    return {
+        "of_s": full,
+        "skipped_actions": skipped_actions,
+        "skipped_expectations": skipped_expectations,
+    }
+
+
+def _prepare(
+    inst: Instance,
+    scn: Scenario,
+    port: int,
+    recorder: bool,
+    rm_src: Path | None = None,
+    ha_version: str = DEFAULT_HA_VERSION,
+) -> None:
     inst.create_dirs()
     inst.scenario_path.write_text(json.dumps(_scenario_json(scn), indent=2, default=str))
     cidrs = ["127.0.0.1/32", "::1/128"]
@@ -80,6 +117,7 @@ def _prepare(inst: Instance, scn: Scenario, port: int, recorder: bool, rm_src: P
         simhome_src=simhome_src(),
         trusted_cidrs=cidrs,
         recorder=recorder,
+        ha_version=ha_version,
     )
     _apply_seed(inst, scn)
 
@@ -173,13 +211,17 @@ def _kv(pairs: list[str]) -> dict[str, Any]:
 
 def cmd_run(args: argparse.Namespace) -> int:
     scn = load_scenario(args.scenario, _overrides(args.set))
+    partial: dict[str, Any] | None = None
     if args.until:
-        scn.duration = parse_duration(args.until)
+        until = parse_duration(args.until)
+        if until < scn.duration:
+            partial = _cut_to(scn, until)
+        scn.duration = until
     _check_frontend() if args.ui else None
     inst = Instance.run(scn.name)
     port = inst_mod.allocate_port(inst.name, batch=True)
     rm_src = roommind_src(override=args.roommind_src)
-    _prepare(inst, scn, port, args.recorder, rm_src)
+    _prepare(inst, scn, port, args.recorder, rm_src, args.ha)
     src = source_info(rm_src)
     inst.write_meta(
         name=inst.name,
@@ -193,6 +235,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     py = _python(args.ha)
     max_real = parse_duration(args.max_real)
     print(f"run {inst.dir.name}: {scn.name}, {format_offset(scn.duration)} simulated", flush=True)
+    if partial:
+        inst.write_meta(partial=partial)
+        print(
+            f"  partial run, scenario is {format_offset(partial['of_s'])}: skipped "
+            f"{partial['skipped_actions']} timeline action(s) and {partial['skipped_expectations']} "
+            "expectation(s), the result is not the scenario's",
+            flush=True,
+        )
     print(f"  RoomMind {src.get('git', '?')} ({src['path']})", flush=True)
     t0 = time.time()
     with (inst.logs_dir / "boot.log").open("ab") as log:
@@ -430,7 +480,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     if rm_src == REPO_ROOT / "custom_components" / "roommind":
         _check_frontend()
     port = inst_mod.allocate_port(args.name)
-    _prepare(inst, scn, port, args.recorder, rm_src)
+    _prepare(inst, scn, port, args.recorder, rm_src, args.ha)
     inst.write_meta(
         name=args.name, kind="live", port=port, ha_version=args.ha, source=source_info(rm_src), scenario=scn.name
     )
@@ -627,7 +677,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
     b = json.loads((b_dir / "summary.json").read_text())
     print(f"A: {a_dir.name}  ({(a.get('source') or {}).get('git', '?')})")
     print(f"B: {b_dir.name}  ({(b.get('source') or {}).get('git', '?')})")
-    for group in ("rooms", "devices", "covers", "model"):
+    names = dict(
+        rooms="room", devices="device", covers="cover", model="model", appliances="appliance", sensors="sensor"
+    )
+    for group, label in names.items():
         for name, ma in a["metrics"].get(group, {}).items():
             mb = b["metrics"].get(group, {}).get(name, {})
             rows = []
@@ -638,7 +691,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     pct = f" ({100 * delta / va:+.0f}%)" if va else ""
                     rows.append(f"    {key:22} {va:>10} -> {vb:<10} {delta:+.3g}{pct}")
             if rows:
-                print(f"  {dict(rooms='room', devices='device', covers='cover', model='model')[group]} {name}")
+                print(f"  {label} {name}")
                 print("\n".join(rows))
     ea = {e["label"]: e["passed"] for e in a.get("expectations", [])}
     for e in b.get("expectations", []):
@@ -788,7 +841,10 @@ def _parser() -> argparse.ArgumentParser:
     shot.add_argument("--wait", type=float, default=4.0, help="seconds to let the panel settle")
     shot.add_argument("--full", action="store_true", help="full page")
     shot.add_argument(
-        "--do", action="append", default=[], help="click:<text> | css:<selector> | wait:<ms> | scroll:<px>, repeatable"
+        "--do",
+        action="append",
+        default=[],
+        help="click:<text> | css:<selector> | hover:<selector>[@x,y] | type:<text> | wait:<ms> | scroll:<px>, repeatable",
     )
     shot.add_argument("--out")
     shot.set_defaults(func=cmd_shot)

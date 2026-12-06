@@ -150,8 +150,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         await _async_release_all_valves(hass)
     if unload_ok:
+        coordinator = hass.data[DOMAIN].pop("coordinator", None)
+        if coordinator is not None:
+            coordinator.cancel_master_delay_timers()
         hass.data[DOMAIN].pop(entry.entry_id)
-        hass.data[DOMAIN].pop("coordinator", None)
 
     # Remove panel if no entries remain
     if not hass.data[DOMAIN]:
@@ -222,7 +224,10 @@ async def _async_register_card(hass: HomeAssistant) -> None:
 
 
 async def _async_register_panel(hass: HomeAssistant) -> None:
-    """Register the RoomMind custom panel in the sidebar."""
+    """Register the RoomMind custom panel in the sidebar.
+
+    The version query makes browsers fetch the new panel after an update instead of a cached one.
+    """
     if hass.data[DOMAIN].get("panel_registered"):
         return
 
@@ -248,12 +253,13 @@ async def _async_register_panel(hass: HomeAssistant) -> None:
             sidebar_title="RoomMind",
             sidebar_icon="mdi:home-thermometer",
             frontend_url_path="roommind",
+            require_admin=True,
             config={
                 "_panel_custom": {
                     "name": "roommind-panel",
                     "embed_iframe": False,
                     "trust_external": False,
-                    "js_url": "/roommind/roommind-panel.js",
+                    "js_url": f"/roommind/roommind-panel.js?v={VERSION}",
                 }
             },
         )

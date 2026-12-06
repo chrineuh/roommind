@@ -4,9 +4,12 @@
 import { html, css, nothing } from "lit";
 import { RsSettingsBase } from "./rs-settings-base";
 import { customElement, property, state } from "lit/decorators.js";
-import type { HomeAssistant, RoomConfig } from "../../types";
+import type { HomeAssistant, PresenceAwayAction, RoomConfig } from "../../types";
+import { fireSaveStatus } from "../../utils/events";
 import { localize } from "../../utils/localize";
-import { getSelectValue, fireSaveStatus } from "../../utils/events";
+import "../shared/rs-segmented";
+import "../shared/rs-icon-button";
+import "../shared/rs-field";
 
 /** Learned arrivals of one presence entity (roommind/presence/arrivals). */
 interface ArrivalSummary {
@@ -24,8 +27,9 @@ export class RsSettingsPresence extends RsSettingsBase {
   @property({ attribute: false }) public hass!: HomeAssistant;
   @property({ type: Boolean }) public presenceEnabled = false;
   @property({ type: Array }) public presencePersons: string[] = [];
-  @property({ type: String }) public presenceAwayAction: "eco" | "off" = "eco";
+  @property({ type: String }) public presenceAwayAction: PresenceAwayAction = "eco";
   @property({ type: Boolean }) public presenceClearsOverride = false;
+  @property({ type: Boolean }) public presenceEndsOverride = false;
   @property({ type: Boolean }) public presencePreheat = false;
   @property({ type: Number }) public presencePreheatMinutes = 60;
   @property({ type: Boolean }) public presenceLocation = false;
@@ -44,6 +48,17 @@ export class RsSettingsPresence extends RsSettingsBase {
   connectedCallback() {
     super.connectedCallback();
     void this._loadArrivals();
+  }
+
+  private get _overrideMode(): "keep" | "pause" | "end" {
+    if (this.presenceEndsOverride) return "end";
+    return this.presenceClearsOverride ? "pause" : "keep";
+  }
+
+  private _setOverrideMode(mode: string) {
+    if (!mode || mode === this._overrideMode) return;
+    this._fire("presenceClearsOverride", mode === "pause");
+    this._fire("presenceEndsOverride", mode === "end");
   }
 
   private async _loadArrivals() {
@@ -114,7 +129,7 @@ export class RsSettingsPresence extends RsSettingsBase {
       (this.hass.states[pid]?.attributes?.friendly_name as string) ??
       pid.split(".").slice(1).join(".");
     return html`
-      <span class="toggle-label">${localize("presence.assignment_title", l)}</span>
+      <span class="field-label">${localize("presence.assignment_title", l)}</span>
       <span class="field-hint">${localize("presence.assignment_hint", l)}</span>
       <div class="matrix" style="--cols:${persons.length}">
         <div class="matrix-row head">
@@ -211,17 +226,14 @@ export class RsSettingsPresence extends RsSettingsBase {
       <span class="field-hint">${hint}</span>
     `;
     return html`
-      <div class="toggle-row">
-        <div class="toggle-text">
-          <span class="toggle-label">${localize("presence.location_label", l)}</span>
-          <span class="toggle-hint">${localize("presence.location_hint", l)}</span>
-        </div>
-        <ha-switch
-          .checked=${this.presenceLocation}
-          @change=${(e: Event) =>
-            this._fire("presenceLocation", (e.target as HTMLInputElement).checked)}
-        ></ha-switch>
-      </div>
+      <rs-list-row
+        switch
+        wrap
+        .heading=${localize("presence.location_label", l)}
+        .secondary=${localize("presence.location_hint", l)}
+        .checked=${this.presenceLocation}
+        @toggle-changed=${(e: CustomEvent<boolean>) => this._fire("presenceLocation", e.detail)}
+      ></rs-list-row>
       ${
         this.presenceLocation
           ? html`
@@ -243,17 +255,14 @@ export class RsSettingsPresence extends RsSettingsBase {
                 2000,
                 10,
               )}
-              <div class="toggle-row">
-                <div class="toggle-text">
-                  <span class="toggle-label">${localize("presence.trip_vacation_label", l)}</span>
-                  <span class="toggle-hint">${localize("presence.trip_vacation_hint", l)}</span>
-                </div>
-                <ha-switch
-                  .checked=${this.presenceTripVacation}
-                  @change=${(e: Event) =>
-                    this._fire("presenceTripVacation", (e.target as HTMLInputElement).checked)}
-                ></ha-switch>
-              </div>
+              <rs-list-row
+                switch
+                wrap
+                .heading=${localize("presence.trip_vacation_label", l)}
+                .secondary=${localize("presence.trip_vacation_hint", l)}
+                .checked=${this.presenceTripVacation}
+                @toggle-changed=${(e: CustomEvent<boolean>) => this._fire("presenceTripVacation", e.detail)}
+              ></rs-list-row>
               <div class="locations">
                 ${this.presencePersons.map((pid) => {
                   const a = this._arrivals[pid];
@@ -290,17 +299,14 @@ export class RsSettingsPresence extends RsSettingsBase {
     const l = this.hass.language;
     const days = [0, 1, 2, 3, 4, 5, 6];
     return html`
-      <div class="toggle-row">
-        <div class="toggle-text">
-          <span class="toggle-label">${localize("presence.preheat_label", l)}</span>
-          <span class="toggle-hint">${localize("presence.preheat_hint", l)}</span>
-        </div>
-        <ha-switch
-          .checked=${this.presencePreheat}
-          @change=${(e: Event) =>
-            this._fire("presencePreheat", (e.target as HTMLInputElement).checked)}
-        ></ha-switch>
-      </div>
+      <rs-list-row
+        switch
+        wrap
+        .heading=${localize("presence.preheat_label", l)}
+        .secondary=${localize("presence.preheat_hint", l)}
+        .checked=${this.presencePreheat}
+        @toggle-changed=${(e: CustomEvent<boolean>) => this._fire("presencePreheat", e.detail)}
+      ></rs-list-row>
       ${
         this.presencePreheat
           ? html`
@@ -318,7 +324,7 @@ export class RsSettingsPresence extends RsSettingsBase {
                 }}
               ></ha-textfield>
               <span class="field-hint">${localize("presence.preheat_minutes_hint", l)}</span>
-              <span class="toggle-label">${localize("presence.learned_title", l)}</span>
+              <span class="field-label">${localize("presence.learned_title", l)}</span>
               <div class="arrivals">
                 <div class="arrival-row head">
                   <span></span>
@@ -369,23 +375,21 @@ export class RsSettingsPresence extends RsSettingsBase {
     const l = this.hass.language;
 
     return html`
-      <div class="toggle-row">
-        <div class="toggle-text">
-          <span class="toggle-label">${localize("presence.title", l)}</span>
-          <span class="toggle-hint">${localize("presence.hint", l)}</span>
-        </div>
-        <ha-switch
+      <div class="settings-section first">
+        <rs-list-row
+          switch
+          wrap
+          .heading=${localize("presence.switch", l)}
           .checked=${this.presenceEnabled}
-          @change=${(e: Event) =>
-            this._fire("presenceEnabled", (e.target as HTMLInputElement).checked)}
-        ></ha-switch>
+          @toggle-changed=${(e: CustomEvent<boolean>) => this._fire("presenceEnabled", e.detail)}
+        ></rs-list-row>
       </div>
 
       ${
         this.presenceEnabled
           ? html`
-              <div class="detail-section">
-                <span class="field-hint">${localize("presence.hint_detail", l)}</span>
+              <div class="settings-section stack">
+                <p class="note">${localize("presence.hint_detail", l)}</p>
                 ${
                   this.presencePersons.length > 0
                     ? html`
@@ -396,21 +400,20 @@ export class RsSettingsPresence extends RsSettingsBase {
                               pid.split(".").slice(1).join(".");
                             return html`
                               <div class="person-row">
-                                <ha-icon
-                                  icon="mdi:account"
-                                  style="--mdc-icon-size: 18px; color: var(--secondary-text-color)"
-                                ></ha-icon>
+                                <ha-icon icon="mdi:account" aria-hidden="true"></ha-icon>
                                 <span class="person-name"
                                   >${name}${this._renderHomeZones(pid)}</span
                                 >
-                                <ha-icon-button
-                                  .path=${"M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"}
+                                <rs-icon-button
+                                  size="sm"
+                                  icon="mdi:close"
+                                  .label=${localize("common.remove_named", l, { name: String(name) })}
                                   @click=${() =>
                                     this._fire(
                                       "presencePersons",
                                       this.presencePersons.filter((p) => p !== pid),
                                     )}
-                                ></ha-icon-button>
+                                ></rs-icon-button>
                               </div>
                             `;
                           })}
@@ -433,44 +436,71 @@ export class RsSettingsPresence extends RsSettingsBase {
                     picker.value = "";
                   }}
                 ></ha-entity-picker>
-                <ha-select
+              </div>
+              <div class="settings-section">
+                <span class="field-label">${localize("presence.away_action_label", l)}</span>
+                <rs-segmented
+                  wrap
                   .label=${localize("presence.away_action_label", l)}
-                  .value=${this.presenceAwayAction}
                   .options=${[
-                    { value: "eco", label: localize("presence.away_action_eco", l) },
-                    { value: "off", label: localize("presence.away_action_off", l) },
+                    {
+                      value: "eco",
+                      label: localize("presence.away_action_eco", l),
+                      icon: "mdi:leaf",
+                    },
+                    {
+                      value: "away",
+                      label: localize("presence.away_action_away", l),
+                      icon: "mdi:home-export-outline",
+                    },
+                    {
+                      value: "off",
+                      label: localize("presence.away_action_off", l),
+                      icon: "mdi:power",
+                    },
                   ]}
-                  fixedMenuPosition
-                  @selected=${(e: Event) => {
-                    const val = getSelectValue(e) as "eco" | "off";
+                  .value=${this.presenceAwayAction}
+                  @value-changed=${(e: CustomEvent<{ value: string }>) => {
+                    const val = e.detail.value as PresenceAwayAction;
                     if (val && val !== this.presenceAwayAction)
                       this._fire("presenceAwayAction", val);
                   }}
-                  @closed=${(e: Event) => e.stopPropagation()}
-                  style="margin-top: 8px"
-                >
-                  <ha-list-item value="eco"
-                    >${localize("presence.away_action_eco", l)}</ha-list-item
-                  >
-                  <ha-list-item value="off"
-                    >${localize("presence.away_action_off", l)}</ha-list-item
-                  >
-                </ha-select>
-                <div class="toggle-row">
-                  <div class="toggle-text">
-                    <span class="toggle-label"
-                      >${localize("presence.clears_override_label", l)}</span
-                    >
-                    <span class="toggle-hint">${localize("presence.clears_override_hint", l)}</span>
-                  </div>
-                  <ha-switch
-                    .checked=${this.presenceClearsOverride}
-                    @change=${(e: Event) =>
-                      this._fire("presenceClearsOverride", (e.target as HTMLInputElement).checked)}
-                  ></ha-switch>
-                </div>
-                ${this._renderAssignment()} ${this._renderPreheat()} ${this._renderLocation()}
+                ></rs-segmented>
               </div>
+              <div class="settings-section">
+                <rs-field
+                  .label=${localize("presence.override_label", l)}
+                  .info=${localize("presence.override_hint", l)}
+                >
+                  <rs-segmented
+                    wrap
+                    .label=${localize("presence.override_label", l)}
+                    .options=${[
+                      {
+                        value: "keep",
+                        label: localize("presence.override_keep", l),
+                        icon: "mdi:thermometer-check",
+                      },
+                      {
+                        value: "pause",
+                        label: localize("presence.override_pause", l),
+                        icon: "mdi:pause",
+                      },
+                      {
+                        value: "end",
+                        label: localize("presence.override_end", l),
+                        icon: "mdi:stop",
+                      },
+                    ]}
+                    .value=${this._overrideMode}
+                    @value-changed=${(e: CustomEvent<{ value: string }>) =>
+                      this._setOverrideMode(e.detail.value)}
+                  ></rs-segmented>
+                </rs-field>
+              </div>
+              <div class="settings-section stack">${this._renderAssignment()}</div>
+              <div class="settings-section stack">${this._renderPreheat()}</div>
+              <div class="settings-section stack">${this._renderLocation()}</div>
             `
           : nothing
       }
@@ -480,13 +510,6 @@ export class RsSettingsPresence extends RsSettingsBase {
   static styles = [
     RsSettingsBase.settingsBaseStyles,
     css`
-      .detail-section {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-        margin-top: 12px;
-      }
-
       .person-list {
         display: flex;
         flex-direction: column;
@@ -495,21 +518,21 @@ export class RsSettingsPresence extends RsSettingsBase {
       .person-row {
         display: flex;
         align-items: center;
-        gap: 10px;
-        padding: 4px 8px 4px 12px;
-        border-radius: 8px;
-        background: rgba(0, 0, 0, 0.04);
+        gap: var(--rs-space-3);
+        padding: 2px 4px 2px 12px;
+        border-radius: var(--rs-radius-sm);
+        background: var(--rs-fill);
+        --mdc-icon-size: 18px;
+      }
+      .person-row ha-icon {
+        color: var(--secondary-text-color);
       }
       .person-name {
         flex: 1;
-        font-size: 14px;
+        min-width: 0;
+        font-size: var(--rs-font-md);
         font-weight: 500;
-      }
-      .person-name small {
-        display: block;
-        font-weight: 400;
-        font-size: 11px;
-        color: var(--secondary-text-color);
+        overflow-wrap: anywhere;
       }
       .home-zones {
         display: flex;

@@ -47,6 +47,8 @@ def _setup(
         "presence_preheat_minutes": preheat_minutes,
         "arrival_history": history,
         "presence_location": location,
+        # Away temperatures apply with the "away" action (upstream semantics)
+        "presence_away_action": "away",
         **(extra_settings or {}),
     }
     person = MagicMock()

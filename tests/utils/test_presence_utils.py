@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from custom_components.roommind.utils.presence_utils import is_presence_away
+from custom_components.roommind.utils.presence_utils import is_presence_away, presence_state
 
 
 def _make_hass(**kwargs) -> MagicMock:
@@ -373,3 +373,33 @@ def test_zone_matched_by_object_id_when_zone_state_missing():
     assert presence_entity_home(state, set()) is False
     assert presence_entity_home(None) is None
     assert presence_entity_home(_make_state("binary_sensor.x", "on"), {"garten"}) is True
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        ({"person.anna": "home", "person.ben": "unavailable"}, "home"),
+        ({"person.anna": "unavailable", "person.ben": "home"}, "home"),
+        ({"person.anna": "not_home", "person.ben": "unknown"}, "unknown"),
+        ({"person.anna": "not_home", "person.ben": "not_home"}, "away"),
+    ],
+)
+def test_presence_state_tells_home_away_and_unknown(states, expected):
+    """A tracker outage is unknown, not home: it must not arm presence_ends_override."""
+    hass = _make_hass()
+    hass.states.get = MagicMock(side_effect=lambda eid: _make_state(eid, states[eid]))
+    settings = {"presence_enabled": True, "presence_persons": list(states)}
+    assert presence_state(hass, {}, settings) == expected
+
+
+def test_presence_state_unknown_without_presence_detection():
+    hass = _make_hass()
+    assert presence_state(hass, {}, {"presence_enabled": False, "presence_persons": ["person.anna"]}) == "unknown"
+    assert presence_state(hass, {}, {"presence_enabled": True, "presence_persons": []}) == "unknown"
+
+
+def test_presence_state_unknown_while_an_entity_has_no_state_yet(monkeypatch):
+    hass = _make_hass()
+    hass.is_running = False
+    hass.states.get = MagicMock(return_value=None)
+    assert presence_state(hass, {}, {"presence_enabled": True, "presence_persons": ["person.anna"]}) == "unknown"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from functools import partial
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from ..const import (
     APPROACH_RATE_MIN,
@@ -13,6 +13,7 @@ from ..const import (
     DEFAULT_COMFORT_WEIGHT,
     DEFAULT_OUTDOOR_COOLING_MIN,
     DEFAULT_OUTDOOR_HEATING_MAX,
+    HEATING_SYSTEM_RADIATOR,
     MODE_COOLING,
     MODE_HEATING,
     MODE_IDLE,
@@ -35,15 +36,25 @@ from .mpc_controller import (
     outdoor_gate_limits,
     valve_demand,
 )
-from .mpc_optimizer import MPCOptimizer, preheat_max_blocks, slow_start_penalty
+from .mpc_optimizer import (
+    MPCOptimizer,
+    preheat_lead_blocks,
+    preheat_max_blocks,
+    slow_start_penalty,
+    visible_heat_cool,
+)
 from .residual_heat import (
     advance_rebound,
     build_residual_series,
     compute_residual_heat,
     get_min_run_blocks,
+    heat_min_run_blocks,
     mean_rebound,
 )
 from .thermal_model import RCModel, ThermalEKF
+
+if TYPE_CHECKING:
+    from ..managers.solar_sensor_manager import RoomSolar
 
 
 def build_forecast_outdoor_series(
@@ -89,6 +100,7 @@ def build_forecast_solar_series(
     forecast: list[dict],
     n_blocks: int,
     shading_factor: float = 1.0,
+    room_solar: RoomSolar | None = None,
 ) -> list[float] | None:
     """Build solar series for analytics prediction from forecast cloud coverage.
 
@@ -113,6 +125,9 @@ def build_forecast_solar_series(
             cloud_series.append(cloud_series[-1] if cloud_series else None)
 
     series = build_solar_series(latitude, longitude, n_blocks, 5.0, cloud_series=cloud_series)
+    if room_solar is not None:
+        # The room's sun sensor: same profile as the controller's forecast
+        series = room_solar.scale(series, time.time(), 5.0)
     if series is not None and shading_factor != 1.0:
         series = [s * shading_factor for s in series]
     return series
@@ -166,6 +181,8 @@ def simulate_prediction(
     heating_system_type: str = "",
     heating_duration_minutes: float = 0.0,
     last_power_fraction: float = 1.0,
+    residual_scale: float = 1.0,
+    residual_tau: float | None = None,
     q_occupancy: float = 0.0,
     previous_mode: str = MODE_IDLE,
     mode_elapsed_minutes: float | None = None,
@@ -199,6 +216,8 @@ def simulate_prediction(
             heating_system_type=heating_system_type,
             heating_duration_minutes=heating_duration_minutes,
             last_power_fraction=last_power_fraction,
+            residual_scale=residual_scale,
+            residual_tau=residual_tau,
             q_occupancy=q_occupancy,
             previous_mode=previous_mode,
             mode_elapsed_minutes=mode_elapsed_minutes,
@@ -220,6 +239,8 @@ def simulate_prediction(
         heating_system_type=heating_system_type,
         heating_duration_minutes=heating_duration_minutes,
         last_power_fraction=last_power_fraction,
+        residual_scale=residual_scale,
+        residual_tau=residual_tau,
         q_occupancy=q_occupancy,
         previous_mode=previous_mode,
         mode_elapsed_minutes=mode_elapsed_minutes,
@@ -293,6 +314,29 @@ def _continuation_power(
     )
 
 
+def _schedule_series(window: list[dict], T: float) -> tuple[list[float], list[float]] | None:
+    """Heat and cool targets of the window without the price shift, None when nothing is shifted.
+
+    Same series the controller hands the pre-heat and pre-cool deadlines (``schedule_target_resolver``).
+    """
+    if not any(tf.get("price_shift_heat") or tf.get("price_shift_cool") for tf in window):
+        return None
+
+    def unshifted(value: float | None, shift: float | None) -> float | None:
+        # Rounded: the forecast's targets are, and float noise would read as a schedule rise
+        return round(value - (shift or 0.0), 3) if value is not None else None
+
+    filled = [
+        fill_missing_targets(
+            unshifted(tf.get("heat_target", tf["target_temp"]), tf.get("price_shift_heat")),
+            unshifted(tf.get("cool_target", tf["target_temp"]), tf.get("price_shift_cool")),
+            T,
+        )
+        for tf in window
+    ]
+    return [h for h, _ in filled], [c for _, c in filled]
+
+
 def _simulate_mpc(
     model: RCModel,
     target_forecast: list[dict],
@@ -307,6 +351,8 @@ def _simulate_mpc(
     heating_system_type: str = "",
     heating_duration_minutes: float = 0.0,
     last_power_fraction: float = 1.0,
+    residual_scale: float = 1.0,
+    residual_tau: float | None = None,
     q_occupancy: float = 0.0,
     previous_mode: str = MODE_IDLE,
     mode_elapsed_minutes: float | None = None,
@@ -338,7 +384,14 @@ def _simulate_mpc(
     )
 
     rules = heating_system_type if run_system is None else run_system
-    min_run = get_min_run_blocks(rules, PLAN_DT_MINUTES)
+    min_run = heat_min_run_blocks(
+        rules,
+        PLAN_DT_MINUTES,
+        q_heat=model.Q_heat,
+        scale=residual_scale,
+        tau_minutes=residual_tau,
+        fast_heater=acs_can_heat,
+    )
     cool_min_run = get_min_run_blocks("", PLAN_DT_MINUTES)
     slow_heat = is_slow_heat(min_run)
     start_penalty = slow_start_penalty(min_run, PLAN_DT_MINUTES)
@@ -351,10 +404,13 @@ def _simulate_mpc(
     run_seconds: float | None = (
         mode_elapsed_minutes * 60 if previous_mode != MODE_IDLE and mode_elapsed_minutes is not None else None
     )
-    # Track residual heat through simulated mode transitions
+    # Track residual heat through simulated mode transitions; a run in progress
+    # counts, so stopping it at once leaves its afterglow like in the controller
     sim_residual_elapsed = 0.0  # minutes since simulated heating stopped
-    sim_heating_blocks = 0  # blocks of simulated heating for charge fraction
-    sim_was_heating = False
+    # (radiators only, as in the controller)
+    sim_was_heating = heating_system_type == HEATING_SYSTEM_RADIATOR and previous_mode == MODE_HEATING
+    sim_was_heating = sim_was_heating and run_seconds is not None
+    sim_heating_blocks = round(cast(float, run_seconds) / block_seconds) if sim_was_heating else 0
     # Seed with real residual state
     current_q_residual = q_residual
     charge = q_rebound
@@ -387,6 +443,15 @@ def _simulate_mpc(
             ]
             heat_series = [h for h, _ in filled]
             cool_series = [c for _, c in filled]
+            schedule_series = _schedule_series(window, T)
+            # Schedule blocks with their own ``preheat`` (see make_preheat_lead_resolver)
+            block_leads = window and "preheat_lead" in window[0]
+            room_preheat = room_config.get("preheat_enabled", True)
+            lead_blocks: list[int | None] | None = None
+            if block_leads:
+                lead_blocks = [preheat_lead_blocks(tf.get("preheat_lead"), PLAN_DT_MINUTES) for tf in window]
+            elif not room_preheat:
+                lead_blocks = [0] * len(window)
             remaining_outdoor = outdoor_series[i : i + len(window)]
             remaining_solar = solar_series[i : i + len(window)] if solar_series else None
             # Build residual series for remaining blocks
@@ -399,6 +464,8 @@ def _simulate_mpc(
                     PLAN_DT_MINUTES,
                     last_power_fraction,
                     sim_heating_blocks * PLAN_DT_MINUTES if sim_was_heating else heating_duration_minutes,
+                    residual_scale,
+                    residual_tau,
                 )
             optimizer = MPCOptimizer(
                 model=model,
@@ -415,9 +482,10 @@ def _simulate_mpc(
                 approach_rate=approach_rate,
                 start_penalty=start_penalty,
                 fast_heater_shares_model=acs_can_heat,
-                preheat_max_blocks=preheat_max_blocks(
-                    cw, PLAN_DT_MINUTES, enabled=room_config.get("preheat_enabled", True)
-                ),
+                preheat_max_blocks=preheat_max_blocks(cw, PLAN_DT_MINUTES, enabled=bool(block_leads) or room_preheat),
+                residual_scale=residual_scale,
+                residual_tau=residual_tau,
+                preheat_lead_blocks=lead_blocks,
             )
             plan = optimizer.optimize(
                 T_room=T,
@@ -430,14 +498,22 @@ def _simulate_mpc(
                 occupancy_series=[q_occupancy] * len(remaining_outdoor),
                 rebound_charge=charge,
                 initial_mode=prev_action,
+                heat_run=(
+                    (cast(float, run_seconds) / 60.0, last_power_fraction)
+                    if rules == HEATING_SYSTEM_RADIATOR and prev_action == MODE_HEATING and run_seconds is not None
+                    else None
+                ),
+                schedule_heat_series=schedule_series[0] if schedule_series else None,
+                schedule_cool_series=schedule_series[1] if schedule_series else None,
             )
             in_run = run_seconds is not None
+            near_heat, near_cool = visible_heat_cool(heat_series, cool_series, lead_blocks, slow_heat=slow_heat)
             action, pf = decide_mpc_action(
                 plan.get_current_action(),
                 plan.get_current_power_fraction(),
                 T,
-                heat_series,
-                cool_series,
+                near_heat,
+                near_cool,
                 guard_blocks=max(SAFETY_GUARD_MIN_BLOCKS, min_run, plan.lookahead_blocks, plan.preheat_blocks + 1),
                 slow_heat=slow_heat,
                 previous_mode=prev_action,
@@ -494,6 +570,8 @@ def _simulate_mpc(
                     heating_system_type,
                     last_power_fraction,
                     sim_heating_blocks * PLAN_DT_MINUTES,
+                    residual_scale,
+                    residual_tau,
                 )
 
         if action == MODE_IDLE:
@@ -531,6 +609,8 @@ def _simulate_bangbang(
     heating_system_type: str = "",
     heating_duration_minutes: float = 0.0,
     last_power_fraction: float = 1.0,
+    residual_scale: float = 1.0,
+    residual_tau: float | None = None,
     q_occupancy: float = 0.0,
     previous_mode: str = MODE_IDLE,
     mode_elapsed_minutes: float | None = None,
@@ -639,6 +719,8 @@ def _simulate_bangbang(
                     heating_system_type,
                     last_power_fraction,
                     sim_heating_blocks * 5.0,
+                    residual_scale,
+                    residual_tau,
                 )
 
         pred_temps.append(round(T, 2))

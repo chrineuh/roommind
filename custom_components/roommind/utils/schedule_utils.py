@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import math
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -19,13 +21,22 @@ from ..const import (
     DEFAULT_COMFORT_HEAT,
     DEFAULT_ECO_COOL,
     DEFAULT_ECO_HEAT,
+    DEFAULT_OVERRIDE_DURATION_MINUTES,
+    MAX_OVERRIDE_DURATION_MINUTES,
     MAX_TARGET_TEMP,
+    MIN_OVERRIDE_DURATION_MINUTES,
     MIN_TARGET_TEMP,
     OVERRIDE_BOOST,
+    OVERRIDE_DURATION_MINUTES,
+    OVERRIDE_DURATION_PERMANENT,
     OVERRIDE_ECO,
+    PRESENCE_OVERRIDE_PAUSE,
+    SCHEDULE_UNREADABLE_HOLD_HOURS,
     TargetTemps,
     is_override_active,
+    presence_override_mode,
 )
+from .price_utils import PriceSignal, apply_price_shift
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,7 +48,7 @@ def find_active_block(schedule_blocks: dict, ts: float) -> dict[str, Any] | None
     Caller must check ``schedule_blocks is None`` before calling.
     """
     dt = dt_util.as_local(datetime.fromtimestamp(ts, tz=UTC))
-    day_name = dt.strftime("%A").lower()
+    day_name = _WEEKDAYS[dt.weekday()]
     current_time = dt.time()
     day_blocks = schedule_blocks.get(day_name, [])
     for block in day_blocks:
@@ -160,8 +171,18 @@ def band_in_force(room: dict, live: dict) -> tuple[float | None, float | None]:
     cool = live.get("cool_target")
     if heat is None and cool is None:
         return override_preset_band(room, OVERRIDE_BOOST)
-    if heat is not None and live.get("mold_prevention_active"):
-        heat -= live.get("mold_prevention_delta") or 0
+    return without_temporary_shifts(heat, cool, live)
+
+
+def without_temporary_shifts(heat: float | None, cool: float | None, live: dict) -> tuple[float | None, float | None]:
+    """Live targets without mold prevention and the electricity price shift: neither is part of
+    the user's band, a slider or wall display mirroring them would echo them back as an override."""
+    if heat is not None:
+        heat -= live.get("price_shift_heat") or 0
+        if live.get("mold_prevention_active"):
+            heat -= live.get("mold_prevention_delta") or 0
+    if cool is not None:
+        cool -= live.get("price_shift_cool") or 0
     return heat, cool
 
 
@@ -272,12 +293,13 @@ def resolve_targets_at_time(
     presence_clears_override: bool = False,
     room_vacant: bool = False,
     away_heat: float | None = None,
+    away_cool: float | None = None,
 ) -> TargetTemps:
     """Resolve dual heat/cool target temps at a specific timestamp.
 
     Returns TargetTemps(heat, cool). None values mean "force off".
     ``room_vacant`` caps the schedule result at eco (occupancy eco, #180).
-    ``away_heat`` is the room's own heat target while everyone is away (eco when None).
+    With presence_away_action "away", nobody home uses away_heat/away_cool (see away_target_temps).
     """
     # 1. Override — split heat/cool dead-band (skipped when presence-away suppresses it)
     if (override_heat is not None or override_cool is not None) and (override_until is None or ts < override_until):
@@ -287,16 +309,60 @@ def resolve_targets_at_time(
     if vacation_until is not None and ts < vacation_until and vacation_temp is not None:
         t = float(vacation_temp)
         return TargetTemps(heat=t, cool=max(t, eco_cool))
+
+    def at_home() -> TargetTemps:
+        targets = _schedule_targets_at_time(
+            ts,
+            schedule_blocks,
+            comfort_heat,
+            comfort_cool,
+            eco_heat,
+            eco_cool,
+            block_temp_converter,
+            schedule_off_action,
+        )
+        return cap_to_eco(targets, eco_heat, eco_cool) if room_vacant else targets
+
     # 2.5 Presence
     if presence_away:
         if presence_away_action == "off":
             return TargetTemps(heat=None, cool=None)
-        return TargetTemps(heat=away_heat if away_heat is not None else eco_heat, cool=eco_cool)
+        if presence_away_action == "away":
+            return away_target_temps(away_heat, away_cool, eco_heat, eco_cool, at_home)
+        return TargetTemps(heat=eco_heat, cool=eco_cool)
     # 3. Schedule blocks
-    targets = _schedule_targets_at_time(
-        ts, schedule_blocks, comfort_heat, comfort_cool, eco_heat, eco_cool, block_temp_converter, schedule_off_action
-    )
-    return cap_to_eco(targets, eco_heat, eco_cool) if room_vacant else targets
+    return at_home()
+
+
+def away_target_temps(
+    away_heat: float | None,
+    away_cool: float | None,
+    eco_heat: float,
+    eco_cool: float,
+    schedule_targets: Callable[[], TargetTemps],
+) -> TargetTemps:
+    """Targets while nobody is home with presence_away_action "away".
+
+    With no side set the room is at eco, exactly as with the "eco" action. Otherwise an unset
+    side is eco and a set side never asks for more than the schedule would at home (D480): away
+    19 °C during an 18 °C night stays at 18, a side the schedule has off stays off, and a schedule
+    that is off entirely stays off (devices off, as at home). ``schedule_targets`` is what applies at home (occupancy eco included) and is only
+    called when a side is set.
+    """
+    if away_heat is None and away_cool is None:
+        return TargetTemps(heat=eco_heat, cool=eco_cool)
+    sched = schedule_targets()
+    if sched.heat is None and sched.cool is None:
+        return sched
+    if away_heat is None:
+        heat: float | None = eco_heat
+    else:
+        heat = None if sched.heat is None else min(float(away_heat), sched.heat)
+    if away_cool is None:
+        cool: float | None = eco_cool
+    else:
+        cool = None if sched.cool is None else max(float(away_cool), sched.cool)
+    return TargetTemps(heat=heat, cool=cool)
 
 
 def cap_to_eco(targets: TargetTemps, eco_heat: float, eco_cool: float) -> TargetTemps:
@@ -346,6 +412,65 @@ def _schedule_targets_at_time(
     if schedule_off_action == "off":
         return TargetTemps(heat=None, cool=None)
     return TargetTemps(heat=eco_heat, cool=eco_cool)
+
+
+# Block data key that sets pre-heating for a block: true/false, or the longest lead in
+# minutes. Absent: the room's switch (preheat_enabled).
+PREHEAT_BLOCK_KEY = "preheat"
+_UNSET: Any = object()
+_TRUE_WORDS = ("true", "on", "yes")
+_FALSE_WORDS = ("false", "off", "no")
+
+
+def parse_block_preheat(raw: Any) -> Any:
+    """Lead a block's ``preheat`` value allows, in seconds: None unlimited, 0 none, _UNSET when absent or unusable."""
+    if raw is None:
+        return _UNSET
+    if isinstance(raw, bool):
+        return None if raw else 0.0
+    if isinstance(raw, str):
+        word = raw.strip().lower()
+        if word in _TRUE_WORDS:
+            return None
+        if word in _FALSE_WORDS:
+            return 0.0
+    try:
+        minutes = float(raw)
+    except (TypeError, ValueError):
+        return _UNSET
+    # inf would overflow the block count and fail the room's whole cycle; the editor reads it as unset too
+    if not math.isfinite(minutes):
+        return _UNSET
+    return max(0.0, minutes) * 60.0
+
+
+def _schedule_sets_preheat(schedule_blocks: dict) -> bool:
+    for day_blocks in schedule_blocks.values():
+        for block in day_blocks or []:
+            data = block.get("data") if isinstance(block, dict) else None
+            if isinstance(data, dict) and parse_block_preheat(data.get(PREHEAT_BLOCK_KEY)) is not _UNSET:
+                return True
+    return False
+
+
+def make_preheat_lead_resolver(schedule_blocks: dict | None, room: dict) -> Callable[[float], float | None] | None:
+    """How far ahead (seconds) the heat target in force at a time may be pre-heated for.
+
+    None from the resolver: as far as the planner looks; 0: no pre-heat, not even
+    within the planner's short lookahead (like the room's switch turned off). A schedule
+    block's ``preheat`` overrides the room's ``preheat_enabled`` for that block.
+    Returns None when no block sets ``preheat``: the room's switch alone applies.
+    """
+    if not schedule_blocks or not _schedule_sets_preheat(schedule_blocks):
+        return None
+    room_lead: float | None = None if room.get("preheat_enabled", True) else 0.0
+
+    def lead(ts: float) -> float | None:
+        data = find_active_block(schedule_blocks, ts)
+        parsed = parse_block_preheat(data.get(PREHEAT_BLOCK_KEY)) if data is not None else _UNSET
+        return room_lead if parsed is _UNSET else cast(float | None, parsed)
+
+    return lead
 
 
 def resolve_schedule_index(
@@ -407,12 +532,56 @@ def next_schedule_change(hass: HomeAssistant, room: dict) -> float | None:
     """Return the timestamp of the active schedule's next block boundary, or None without one."""
     entity_id = get_active_schedule_entity(hass, room)
     state = hass.states.get(entity_id) if entity_id else None
+    return _next_event(state)
+
+
+def _next_event(state: Any) -> float | None:
     raw = state.attributes.get("next_event") if state else None
     if isinstance(raw, str):
         raw = dt_util.parse_datetime(raw)
     if not isinstance(raw, datetime):
         return None
     return raw.timestamp()
+
+
+def override_hold_until(hass: HomeAssistant, room: dict, now: float | None = None) -> float | None:
+    """End of an override held until the schedule changes; None holds until changed.
+
+    None without a schedule and under a schedule without blocks (it never changes).
+    A schedule that cannot be read (missing, unavailable, a past `next_event`) ends
+    the hold after `SCHEDULE_UNREADABLE_HOLD_HOURS`, else it would never end.
+    """
+    entity_id = get_active_schedule_entity(hass, room)
+    if not entity_id:
+        return None
+    now = time.time() if now is None else now
+    state = hass.states.get(entity_id)
+    if state is not None and state.state not in ("unavailable", "unknown"):
+        nxt = _next_event(state)
+        if nxt is None and not state.attributes.get("next_event"):
+            return None
+        if nxt is not None and nxt > now:
+            return nxt
+    return now + SCHEDULE_UNREADABLE_HOLD_HOURS * 3600
+
+
+def override_until_for_room(hass: HomeAssistant, room: dict, now: float | None = None) -> float | None:
+    """Return when a manual target set now ends under the room's override duration, None = until changed.
+
+    Default is the active schedule's next change, like a thermostat's temporary hold
+    (``override_hold_until``: a schedule that cannot be read ends it after a few hours).
+    """
+    mode = room.get("override_duration_mode")
+    if mode == OVERRIDE_DURATION_PERMANENT:
+        return None
+    if mode == OVERRIDE_DURATION_MINUTES:
+        try:
+            minutes = int(room.get("override_duration_minutes", DEFAULT_OVERRIDE_DURATION_MINUTES))
+        except (TypeError, ValueError):
+            minutes = DEFAULT_OVERRIDE_DURATION_MINUTES
+        minutes = max(MIN_OVERRIDE_DURATION_MINUTES, min(MAX_OVERRIDE_DURATION_MINUTES, minutes))
+        return (time.time() if now is None else now) + minutes * 60
+    return override_hold_until(hass, room, now)
 
 
 async def read_schedule_blocks(
@@ -470,6 +639,48 @@ async def read_schedule_blocks(
     return None
 
 
+def schedule_sets_target(ts: float, room: dict, settings: dict, *, presence_away: bool, room_vacant: bool) -> bool:
+    """Whether the schedule (or comfort/eco without one) sets the target at ``ts``.
+
+    Only then may the electricity price shift it: an override is the user's own choice,
+    vacation and absence lower the target on purpose, and an empty room never gets more
+    than eco (#180).
+    """
+    if presence_away or room_vacant:
+        return False
+    vacation_until = settings.get("vacation_until")
+    if vacation_until is not None and settings.get("vacation_temp") is not None and ts < vacation_until:
+        return False
+    if room.get("override_heat") is None and room.get("override_cool") is None:
+        return True
+    override_until = room.get("override_until")
+    return override_until is not None and ts >= override_until
+
+
+def price_shifted(
+    targets: TargetTemps,
+    ts: float,
+    room: dict,
+    settings: dict,
+    price_signal: PriceSignal | None,
+    *,
+    presence_away: bool,
+    room_vacant: bool,
+) -> tuple[TargetTemps, tuple[float, float]]:
+    """Targets moved with the price where the room opted in, and the (heat, cool) shift applied."""
+    shift = float(room.get("price_shift") or 0.0)
+    if price_signal is None or shift <= 0 or room.get("is_outdoor"):
+        return targets, (0.0, 0.0)
+    if not schedule_sets_target(ts, room, settings, presence_away=presence_away, room_vacant=room_vacant):
+        return targets, (0.0, 0.0)
+    shifted = apply_price_shift(targets, price_signal.direction_at(ts), shift)
+
+    def delta(new: float | None, old: float | None) -> float:
+        return round(new - old, 3) if new is not None and old is not None else 0.0
+
+    return shifted, (delta(shifted.heat, targets.heat), delta(shifted.cool, targets.cool))
+
+
 def make_target_resolver(
     schedule_blocks: dict | None,
     room: dict,
@@ -479,6 +690,7 @@ def make_target_resolver(
     mold_prevention_delta: float = 0.0,
     room_vacant: bool = False,
     presence_return_ts: float | None = None,
+    price_signal: PriceSignal | None = None,
 ) -> Callable[[float], TargetTemps]:
     """Create a sync target resolver function (schedule blocks pre-fetched).
 
@@ -497,9 +709,8 @@ def make_target_resolver(
     vacation_temp = settings.get("vacation_temp")
     presence_away_action = settings.get("presence_away_action", "eco")
     schedule_off_action = settings.get("schedule_off_action", "eco")
-    presence_clears_override = bool(settings.get("presence_clears_override", False))
+    presence_clears_override = presence_override_mode(settings) == PRESENCE_OVERRIDE_PAUSE
     climate_mode = room.get("climate_mode", "auto")
-    away_heat = room.get("away_heat")
 
     converter: Callable[[float], float] | None = None
     if hass is not None:
@@ -527,10 +738,14 @@ def make_target_resolver(
             schedule_off_action=schedule_off_action,
             presence_clears_override=presence_clears_override,
             room_vacant=room_vacant,
-            away_heat=away_heat,
+            away_heat=room.get("away_heat"),
+            away_cool=room.get("away_cool"),
         )
         if targets.heat is None and targets.cool is None:
             return targets
+        targets, _ = price_shifted(
+            targets, ts, room, settings, price_signal, presence_away=presence_away, room_vacant=room_vacant
+        )
         return TargetTemps(
             *cap_cool_only_heat(
                 targets.heat + mold_prevention_delta if targets.heat is not None else None,

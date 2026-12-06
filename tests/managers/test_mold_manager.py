@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from custom_components.roommind.const import MOLD_PREVENTION_RELEASE_MINUTES
+from custom_components.roommind.managers import mold_manager
 from custom_components.roommind.managers.mold_manager import MoldManager
+from custom_components.roommind.utils import notification_utils
+
+RELEASE_S = MOLD_PREVENTION_RELEASE_MINUTES * 60
 
 
 @pytest.fixture
 def mm(hass):
     return MoldManager(hass)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The mold manager's clock, moved by the test."""
+    now = {"t": 1_000_000.0}
+    monkeypatch.setattr(mold_manager, "time", SimpleNamespace(time=lambda: now["t"]))
+    monkeypatch.setattr(notification_utils, "time", SimpleNamespace(time=lambda: now["t"]))
+    return now
 
 
 def _settings_prevention_notify(**overrides):
@@ -242,7 +257,7 @@ async def test_detection_notification_sent_on_risk(mm):
 
 
 @pytest.mark.asyncio
-async def test_hysteresis_deactivation(mm):
+async def test_hysteresis_deactivation(mm, clock):
     """Prevention deactivates when surface_rh drops below threshold minus hysteresis."""
     settings = _settings_prevention_notify()
 
@@ -274,7 +289,16 @@ async def test_hysteresis_deactivation(mm):
     assert r1.prevention_active is True
     assert mm._prevention_active["living"] is True
 
-    # Second call: surface_rh drops well below MOLD_SURFACE_RH_WARNING - MOLD_HYSTERESIS (70 - 5 = 65)
+    # Below MOLD_SURFACE_RH_WARNING - MOLD_HYSTERESIS (70 - 5 = 65) the boost still holds for
+    # MOLD_PREVENTION_RELEASE_MINUTES, then it ends
+    clear = {"current_temp": 21.0, "current_humidity": 50.0, "outdoor_temp": 5.0}
+    with patch(
+        "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
+        return_value=("ok", 60.0, 17.0),
+    ):
+        held = await mm.evaluate(area_id="living", area_name="Living Room", settings=settings, **clear)
+    assert held.prevention_active is True
+    clock["t"] += RELEASE_S
     with (
         patch(
             "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
@@ -370,7 +394,7 @@ async def test_sustained_minutes_delays_notification(mm):
 
 
 @pytest.mark.asyncio
-async def test_dismiss_notification_on_risk_clear(mm):
+async def test_dismiss_notification_on_risk_clear(mm, clock):
     """When risk clears (surface_rh < threshold - hysteresis), dismiss is called."""
     settings = _settings_prevention_notify()
 
@@ -400,7 +424,20 @@ async def test_dismiss_notification_on_risk_clear(mm):
             ha_temp_unit_str_fn=lambda: "°C",
         )
 
-    # Now clear risk
+    # Now clear risk, long enough to release the boost
+    with patch(
+        "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
+        return_value=("ok", 60.0, 17.0),
+    ):
+        await mm.evaluate(
+            area_id="living",
+            area_name="Living Room",
+            current_temp=21.0,
+            current_humidity=50.0,
+            outdoor_temp=5.0,
+            settings=settings,
+        )
+    clock["t"] += RELEASE_S
     with (
         patch(
             "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
@@ -525,3 +562,333 @@ async def test_evaluate_passes_custom_f_rsi_from_settings(mm):
     mock_calc.assert_called_once()
     args, kwargs = mock_calc.call_args
     assert kwargs["f_rsi"] == 0.65
+
+
+async def _evaluate(mm, risk, surface_rh, humidity, settings):
+    with (
+        patch(
+            "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
+            return_value=(risk, surface_rh, 15.0),
+        ),
+        patch(
+            "custom_components.roommind.managers.mold_manager.mold_prevention_delta",
+            return_value=2.0,
+        ),
+        patch(
+            "custom_components.roommind.managers.mold_manager.async_send_mold_notification",
+            new_callable=AsyncMock,
+        ),
+        patch("custom_components.roommind.managers.mold_manager.dismiss_mold_notification"),
+    ):
+        return await mm.evaluate(
+            area_id="living",
+            area_name="Living Room",
+            current_temp=20.0,
+            current_humidity=humidity,
+            outdoor_temp=5.0,
+            settings=settings,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("humidity", [58.0, 72.0], ids=["room_rh_ok", "room_rh_over_threshold"])
+async def test_prevention_holds_inside_the_hysteresis_band(mm, clock, humidity):
+    """Raising the target lowers the surface RH: just below the warning the boost must stay,
+    else it switches off, the wall cools and it switches on again every few minutes."""
+    settings = _settings_prevention_notify(mold_prevention_notify_enabled=False)
+    assert (await _evaluate(mm, "warning", 71.0, 60.0, settings)).prevention_delta == 2.0
+    held = await _evaluate(mm, "ok", 67.0, humidity, settings)
+    assert held.prevention_active is True
+    assert held.prevention_delta == 2.0
+    assert (await _evaluate(mm, "ok", 64.0, 55.0, settings)).prevention_active is True
+    clock["t"] += RELEASE_S
+    released = await _evaluate(mm, "ok", 64.0, 55.0, settings)
+    assert released.prevention_active is False
+    assert released.prevention_delta == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_short_dip_below_the_band_does_not_end_the_boost(mm, clock):
+    """A heater warms the air in minutes and the estimated surface RH drops with it, while the
+    wall lags; only a dip that lasts MOLD_PREVENTION_RELEASE_MINUTES ends the boost."""
+    settings = _settings_prevention_notify(mold_prevention_notify_enabled=False)
+    await _evaluate(mm, "warning", 71.0, 60.0, settings)
+    for _ in range(3):
+        clock["t"] += RELEASE_S / 2
+        assert (await _evaluate(mm, "ok", 63.5, 54.0, settings)).prevention_active is True
+        clock["t"] += 180
+        assert (await _evaluate(mm, "warning", 70.4, 61.0, settings)).prevention_active is True
+    assert not mm._clear_since
+
+
+@pytest.mark.asyncio
+async def test_no_prevention_inside_the_band_when_it_was_not_running(mm):
+    settings = _settings_prevention_notify(mold_prevention_notify_enabled=False)
+    result = await _evaluate(mm, "ok", 67.0, 60.0, settings)
+    assert result.prevention_active is False
+    assert result.prevention_delta == 0.0
+
+
+@pytest.mark.asyncio
+async def test_prevention_switched_off_in_settings_releases_at_once(mm):
+    settings = _settings_prevention_notify(mold_prevention_notify_enabled=False)
+    await _evaluate(mm, "warning", 71.0, 60.0, settings)
+    result = await _evaluate(mm, "ok", 67.0, 60.0, {**settings, "mold_prevention_enabled": False})
+    assert result.prevention_active is False
+    assert result.prevention_delta == 0.0
+
+
+@pytest.mark.asyncio
+async def test_no_prevention_in_a_room_that_cannot_heat(mm):
+    """A hallway with sensors only: the risk still counts and warns, the target is never raised."""
+    settings = _settings_prevention_notify()
+    with (
+        patch(
+            "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
+            return_value=("critical", 85.0, 12.0),
+        ),
+        patch(
+            "custom_components.roommind.managers.mold_manager.async_send_mold_notification",
+            new_callable=AsyncMock,
+        ) as mock_notify,
+    ):
+        result = await mm.evaluate(
+            area_id="hallway",
+            area_name="Hallway",
+            current_temp=17.0,
+            current_humidity=78.0,
+            outdoor_temp=0.0,
+            settings=settings,
+            celsius_delta_to_ha_fn=lambda x: x,
+            ha_temp_unit_str_fn=lambda: "°C",
+            can_heat=False,
+        )
+
+    assert result.risk_level == "critical"
+    assert result.prevention_active is False
+    assert result.prevention_delta == 0.0
+    suffixes = [c.kwargs["tag_suffix"] for c in mock_notify.call_args_list]
+    assert suffixes == ["risk"]
+
+
+@pytest.mark.asyncio
+async def test_running_prevention_ends_at_once_when_the_room_can_no_longer_heat(mm, clock):
+    settings = _settings_prevention_notify(mold_prevention_notify_enabled=False)
+    assert (await _evaluate(mm, "warning", 71.0, 60.0, settings)).prevention_active is True
+    with (
+        patch(
+            "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
+            return_value=("warning", 71.0, 15.0),
+        ),
+        patch(
+            "custom_components.roommind.managers.mold_manager.async_send_mold_notification",
+            new_callable=AsyncMock,
+        ),
+        patch("custom_components.roommind.managers.mold_manager.dismiss_mold_notification") as mock_dismiss,
+    ):
+        result = await mm.evaluate(
+            area_id="living",
+            area_name="Living Room",
+            current_temp=20.0,
+            current_humidity=60.0,
+            outdoor_temp=5.0,
+            settings=settings,
+            can_heat=False,
+        )
+
+    assert result.prevention_active is False
+    assert result.prevention_delta == 0.0
+    assert {c.args[2] for c in mock_dismiss.call_args_list} == {"risk", "prevention"}
+    assert not mm._prevention_active["living"]
+    assert not mm._clear_since
+
+
+# --- one message per risk, the cooldown across risks and restarts (#592) ---
+
+COOLDOWN_S = 60 * 60
+
+
+def _notify_settings(**overrides):
+    s = {
+        "mold_detection_enabled": True,
+        "mold_prevention_enabled": False,
+        "mold_notifications_enabled": True,
+        "mold_humidity_threshold": 70.0,
+        "mold_sustained_minutes": 0,
+        "mold_notification_cooldown": 60,
+    }
+    s.update(overrides)
+    return s
+
+
+async def _sent(mm, risk, surface_rh, settings, humidity=59.0):
+    """Evaluate once and return the tag suffixes of the messages sent."""
+    with (
+        patch(
+            "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
+            return_value=(risk, surface_rh, 12.0),
+        ),
+        patch(
+            "custom_components.roommind.managers.mold_manager.async_send_mold_notification",
+            new_callable=AsyncMock,
+        ) as mock_notify,
+        patch("custom_components.roommind.managers.mold_manager.dismiss_mold_notification"),
+    ):
+        await mm.evaluate(
+            area_id="bath",
+            area_name="Bathroom",
+            current_temp=17.0,
+            current_humidity=humidity,
+            outdoor_temp=2.0,
+            settings=settings,
+            celsius_delta_to_ha_fn=lambda x: x,
+            ha_temp_unit_str_fn=lambda: "°C",
+        )
+    return [c.kwargs["tag_suffix"] for c in mock_notify.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_a_lasting_risk_sends_one_message(mm, clock):
+    """A cold bathroom at 72 % on the wall for a day got a message every hour (#592)."""
+    settings = _notify_settings()
+    sent = []
+    for _ in range(24 * 6 - 1):
+        sent += await _sent(mm, "warning", 72.0, settings)
+        clock["t"] += 600
+    assert sent == ["risk"]
+
+
+@pytest.mark.asyncio
+async def test_inside_the_hysteresis_band_the_risk_goes_on(mm, clock):
+    """Wall between 65 and 70 %: no risk shown, but the same risk as before, no new message."""
+    settings = _notify_settings()
+    assert await _sent(mm, "warning", 72.0, settings) == ["risk"]
+    clock["t"] += 2 * COOLDOWN_S
+    assert await _sent(mm, "ok", 67.0, settings) == []
+    clock["t"] += 600
+    assert await _sent(mm, "warning", 71.0, settings) == []
+
+
+@pytest.mark.asyncio
+async def test_a_lasting_risk_is_reported_again_when_critical_and_once_a_day(mm, clock):
+    settings = _notify_settings()
+    assert await _sent(mm, "warning", 72.0, settings) == ["risk"]
+    clock["t"] += 600
+    assert await _sent(mm, "critical", 85.0, settings) == []  # inside the cooldown
+    clock["t"] += COOLDOWN_S
+    with (
+        patch(
+            "custom_components.roommind.managers.mold_manager.calculate_mold_risk",
+            return_value=("critical", 85.0, 12.0),
+        ),
+        patch(
+            "custom_components.roommind.managers.mold_manager.async_send_mold_notification",
+            new_callable=AsyncMock,
+        ) as mock_notify,
+    ):
+        await mm.evaluate(
+            area_id="bath",
+            area_name="Bathroom",
+            current_temp=17.0,
+            current_humidity=59.0,
+            outdoor_temp=2.0,
+            settings=settings,
+        )
+    assert mock_notify.call_args.kwargs["title"] == "RoomMind: critical mold risk"
+    clock["t"] += COOLDOWN_S
+    assert await _sent(mm, "warning", 72.0, settings) == []
+    assert await _sent(mm, "critical", 90.0, settings) == []  # already reported as critical
+    clock["t"] += 24 * 3600
+    assert await _sent(mm, "warning", 72.0, settings) == ["risk"]
+    clock["t"] += COOLDOWN_S
+    assert await _sent(mm, "critical", 90.0, settings) == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_risk_inside_the_cooldown_sends_nothing(mm, clock):
+    settings = _notify_settings()
+    assert await _sent(mm, "warning", 75.0, settings) == ["risk"]
+    clock["t"] += 600
+    assert await _sent(mm, "ok", 60.0, settings, humidity=50.0) == []
+    clock["t"] += 600
+    assert await _sent(mm, "warning", 75.0, settings) == []
+    clock["t"] += COOLDOWN_S
+    assert await _sent(mm, "ok", 60.0, settings, humidity=50.0) == []
+    assert await _sent(mm, "warning", 75.0, settings) == ["risk"]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_during_a_risk_sends_nothing_new(hass, mm, clock):
+    settings = _notify_settings(mold_sustained_minutes=30)
+    await _sent(mm, "warning", 72.0, settings)
+    clock["t"] += 1800
+    assert await _sent(mm, "warning", 72.0, settings) == ["risk"]
+    assert mm.dirty is True
+
+    restarted = MoldManager(hass)
+    restarted.load_state(mm.get_state())
+    assert restarted.dirty is False
+    clock["t"] += 2 * COOLDOWN_S
+    for _ in range(12):
+        assert await _sent(restarted, "warning", 72.0, settings) == []
+        clock["t"] += 600
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_a_cleared_risk_may_notify_again(hass, mm, clock):
+    settings = _notify_settings()
+    assert await _sent(mm, "warning", 72.0, settings) == ["risk"]
+    restarted = MoldManager(hass)
+    restarted.load_state(mm.get_state())
+    clock["t"] += COOLDOWN_S
+    assert await _sent(restarted, "ok", 60.0, settings, humidity=50.0) == []
+    assert await _sent(restarted, "warning", 72.0, settings) == ["risk"]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_during_a_boost_sends_no_second_prevention_notice(hass, mm, clock):
+    settings = _settings_prevention_notify(mold_detection_enabled=False, mold_notification_cooldown=60)
+    assert await _sent(mm, "warning", 72.0, settings) == ["prevention"]
+    restarted = MoldManager(hass)
+    restarted.load_state(mm.get_state())
+    clock["t"] += 2 * COOLDOWN_S
+    assert await _sent(restarted, "warning", 72.0, settings) == []
+    assert restarted._prevention_active["bath"] is True
+
+
+async def _release(mm, clock, settings):
+    await _sent(mm, "ok", 60.0, settings, humidity=50.0)
+    clock["t"] += RELEASE_S
+    await _sent(mm, "ok", 60.0, settings, humidity=50.0)
+    assert mm._prevention_active["bath"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_boost_again_inside_the_cooldown_sends_no_second_notice(mm, clock):
+    settings = _settings_prevention_notify(mold_detection_enabled=False, mold_notification_cooldown=60)
+    assert await _sent(mm, "warning", 72.0, settings) == ["prevention"]
+    await _release(mm, clock, settings)
+    clock["t"] += 600
+    assert await _sent(mm, "warning", 72.0, settings) == []
+    await _release(mm, clock, settings)
+    assert await _sent(mm, "warning", 72.0, settings) == ["prevention"]
+
+
+@pytest.mark.asyncio
+async def test_a_boost_that_ended_while_ha_was_down_ends_its_notice_too(hass, mm, clock):
+    settings = _settings_prevention_notify(mold_detection_enabled=False, mold_notification_cooldown=60)
+    assert await _sent(mm, "warning", 72.0, settings) == ["prevention"]
+    restarted = MoldManager(hass)
+    restarted.load_state(mm.get_state())
+    clock["t"] += COOLDOWN_S
+    assert await _sent(restarted, "ok", 60.0, settings, humidity=50.0) == []
+    assert await _sent(restarted, "warning", 72.0, settings) == ["prevention"]
+
+
+@pytest.mark.asyncio
+async def test_switching_mold_off_forgets_the_room(mm, clock):
+    settings = _notify_settings()
+    assert await _sent(mm, "warning", 72.0, settings) == ["risk"]
+    await _sent(mm, "warning", 72.0, {**settings, "mold_detection_enabled": False})
+    assert mm.get_state() == {}
+    assert await _sent(mm, "warning", 72.0, settings) == ["risk"]

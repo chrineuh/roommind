@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import cast
 
 from ..const import (
     DEFAULT_COMFORT_WEIGHT,
     HEATING_SYSTEM_PROFILES,
+    HEATING_SYSTEM_RADIATOR,
     MIN_POWER_FRACTION,
     MODE_COOLING,
     MODE_HEATING,
     MODE_IDLE,
+    RADIATOR_LOOKAHEAD_TAUS,
     SLOW_SYSTEM_START_PENALTY,
 )
-from .residual_heat import advance_rebound, compute_residual_heat, get_min_run_blocks, mean_rebound
+from .residual_heat import advance_rebound, compute_residual_heat, get_min_run_blocks, mean_rebound, residual_tau
 from .thermal_model import RCModel
 
 # Base lookahead for per-block decision cost evaluation. Radiator / unknown
@@ -33,6 +37,8 @@ PREHEAT_MAX_LEAD_HOURS = 12.0
 # Predictions are clamped to [temp_min, temp_max], but never closer than this to where the
 # room starts: a room already past a bound must still see which action moves it back.
 CLAMP_HEADROOM_K = 5.0
+# A radiator run the plan would pause for at most this many blocks runs on instead
+RADIATOR_PAUSE_BLOCKS = 2
 
 
 def preheat_max_blocks(comfort_weight: float, dt_minutes: float = 5.0, *, enabled: bool = True) -> int | None:
@@ -45,6 +51,51 @@ def preheat_max_blocks(comfort_weight: float, dt_minutes: float = 5.0, *, enable
         return None
     hours = PREHEAT_MAX_LEAD_HOURS * max(0.0, comfort_weight) / DEFAULT_COMFORT_WEIGHT
     return int(hours * 60 / dt_minutes)
+
+
+def preheat_lead_blocks(lead_seconds: float | None, dt_minutes: float = 5.0) -> int | None:
+    """A schedule block's pre-heat lead (seconds, None: unlimited) in plan blocks."""
+    if lead_seconds is None:
+        return None
+    return int(max(0.0, lead_seconds) / (dt_minutes * 60.0))
+
+
+def visible_targets(
+    targets: Sequence[float | None], leads: Sequence[int | None] | None, start: int = 0, *, heating: bool
+) -> list[float | None]:
+    """*targets* from plan block *start* on as that block may act on them.
+
+    A stricter target (higher heat, lower cool) whose lead does not reach back to
+    *start* counts as the target at *start*; a milder one stays, so a run still sees a
+    coming setback. Without it a room with pre-heating off still heated up to the
+    lookahead (30 min) ahead of a comfort block (#565). *leads* index the whole plan.
+    """
+    if leads is None or not targets:
+        return list(targets)
+    now = targets[0]
+    out: list[float | None] = []
+    for k, value in enumerate(targets):
+        j = start + k
+        lead = leads[j] if j < len(leads) else None
+        if value is None or lead is None or k <= lead:
+            out.append(value)
+        elif now is None:
+            out.append(None)
+        else:
+            out.append(min(value, now) if heating else max(value, now))
+    return out
+
+
+def visible_heat_cool(
+    heat: list[float], cool: list[float], leads: list[int | None] | None, start: int = 0, *, slow_heat: bool
+) -> tuple[list[float], list[float]]:
+    """``visible_targets`` for both sides. Underfloor heating keeps its heat side: the
+    switch is not offered there, its screed pre-heat is the lookahead itself."""
+    if leads is None:
+        return heat, cool
+    if not slow_heat:
+        heat = cast(list[float], visible_targets(heat, leads, start, heating=True))
+    return heat, cast(list[float], visible_targets(cool, leads, start, heating=False))
 
 
 def slow_start_penalty(min_run_blocks: int, dt_minutes: float = 5.0) -> float:
@@ -97,6 +148,20 @@ def _rebound_step(charge: float | None, Q: float, dt_minutes: float) -> tuple[fl
     return q_rebound, advance_rebound(charge, 0.0, dt_minutes)
 
 
+def _preheat_goal(heat_target_series: list[float], schedule: list[float]) -> list[float]:
+    """Heat target the pre-heat deadline aims at per block.
+
+    The schedule, not the charge on top of it: charging belongs to the cheap hours
+    themselves (the greedy plan does it there), a coasting target stays lowered.
+    """
+    return [min(h, sch) for h, sch in zip(heat_target_series, schedule, strict=False)]
+
+
+def _precool_goal(cool_target_series: list[float], schedule: list[float]) -> list[float]:
+    """Cool target the pre-cool deadline aims at per block (mirror of ``_preheat_goal``)."""
+    return [max(c, sch) for c, sch in zip(cool_target_series, schedule, strict=False)]
+
+
 @dataclass
 class MPCOptimizer:
     """Dynamic Programming optimizer for heating/cooling control.
@@ -125,11 +190,22 @@ class MPCOptimizer:
     start_penalty: float = 0.0  # comfort-weighted cost of starting a heating/cooling run (#429)
     # Longest pre-heat lead the deadline may plan (blocks); None = up to the horizon.
     preheat_max_blocks: int | None = None
+    # Learned multiplier on the heating system's residual heat profile (ResidualHeatLearner)
+    residual_scale: float = 1.0
+    # Learned decay time of that afterglow in minutes (radiators); None uses the profile's
+    residual_tau: float | None = None
+    # Per plan block: the longest lead (blocks) the heat target there may be pre-heated
+    # for, from the schedule block's ``preheat`` or the room's switch; None = no limit.
+    # Applies on top of preheat_max_blocks, which then only carries the slider.
+    preheat_lead_blocks: list[int | None] | None = None
 
     def __post_init__(self) -> None:
         # Set before optimize() runs so callers / patched optimize() still expose
         # a sensible default. optimize() refreshes this from dt_minutes per call.
         self._lookahead_blocks = LOOKAHEAD_BASE_BLOCKS
+        self._glow_cache: dict[tuple[float, tuple[float, float]], float] = {}
+        # (mean rebound, charge after) of an idle step per block length and charge
+        self._rebound_cache: dict[float, dict[float, tuple[float, float]]] = {}
 
     def optimize(
         self,
@@ -144,6 +220,9 @@ class MPCOptimizer:
         occupancy_series: list[float] | None = None,
         initial_mode: str = MODE_IDLE,
         rebound_charge: float | None = None,
+        heat_run: tuple[float, float] | None = None,
+        schedule_heat_series: list[float] | None = None,
+        schedule_cool_series: list[float] | None = None,
     ) -> MPCPlan:
         """Find optimal action sequence over the planning horizon.
 
@@ -161,7 +240,20 @@ class MPCOptimizer:
         ``rebound_charge`` is the AC rebound charge now (residual_heat); it
         decays over the plan and warms idle blocks, like ``residual_series``.
         None leaves the air/mass term out.
+
+        ``heat_run`` is the heating run in progress as (minutes heated, power
+        fraction), radiators only (``HEATING_SYSTEM_RADIATOR``). Stopping it leaves its stored heat in the radiators, so every
+        hypothesis that ends heating sees that afterglow, and a run that can coast
+        to the target on it stops early instead of overshooting. The plan tracks
+        its own runs the same way: idle blocks after a planned run see that run's
+        afterglow instead of ``residual_series`` (the real room's).
+
+        ``schedule_heat_series`` is the heat target without the electricity price shift
+        (None: the room does not follow the price). Only the pre-heat deadline reads it;
+        ``schedule_cool_series`` likewise for the pre-cool deadline.
         """
+        self._glow_cache.clear()  # scale and decay may have changed since the last plan
+        self._rebound_cache.clear()
         if cool_target_series is None:
             cool_target_series = list(heat_target_series)
 
@@ -175,7 +267,15 @@ class MPCOptimizer:
         # horizon without a matching cooling-side synthesis would shift the
         # energy/comfort ratio for COOLING and cause more aggressive AC use.
         profile = HEATING_SYSTEM_PROFILES.get(self.heating_system_type) if self.heating_system_type else None
-        if profile and dt_minutes > 0 and not self.can_cool:
+        if profile and dt_minutes > 0 and self._radiator and not self.can_cool:
+            # Radiators: far enough to see where the run's stored heat takes the room
+            # (its learned decay time; the profile's gives the base lookahead). Not with
+            # an AC in the room, for the same reason as UFH+AC below.
+            tau_blocks = math.ceil(
+                RADIATOR_LOOKAHEAD_TAUS * residual_tau(self.heating_system_type, self.residual_tau) / dt_minutes
+            )
+            self._lookahead_blocks = max(LOOKAHEAD_BASE_BLOCKS, self.min_run_blocks + tau_blocks)
+        elif profile and dt_minutes > 0 and not self.can_cool:
             tau_blocks = math.ceil(profile["tau_minutes"] / dt_minutes)
             self._lookahead_blocks = max(
                 LOOKAHEAD_BASE_BLOCKS,
@@ -202,9 +302,20 @@ class MPCOptimizer:
         last_action = initial_mode
         charge = rebound_charge
         preheat_blocks = 0
+        # Heating run in progress in the plan (minutes, pf), and the last one it stopped (radiators)
+        run = heat_run if initial_mode == MODE_HEATING and self._radiator else None
+        glow: tuple[float, float] | None = None
+        glow_elapsed = 0.0
         # UFH keeps its own pre-heat (longer lookahead with synthesized afterglow): heating
         # a screed until the air reaches the target overshot by the stored heat.
         slow_heat = self.min_run_blocks > get_min_run_blocks("", dt_minutes)
+        heat_goal = _preheat_goal(
+            heat_target_series, schedule_heat_series if schedule_heat_series is not None else heat_target_series
+        )
+        cool_goal = _precool_goal(
+            cool_target_series, schedule_cool_series if schedule_cool_series is not None else cool_target_series
+        )
+        leads = self.preheat_lead_blocks
 
         for i in range(n_blocks):
             T_out = T_outdoor_series[i]
@@ -212,6 +323,8 @@ class MPCOptimizer:
             cool_tgt = cool_target_series[i]
             qs = q_solar[i] if i < len(q_solar) else 0.0
             qr = q_residual[i] if i < len(q_residual) else 0.0
+            if glow is not None:
+                qr = self._afterglow(glow_elapsed, glow)
             qo = q_occupancy[i] if i < len(q_occupancy) else 0.0
 
             # Determine available actions this block
@@ -232,9 +345,24 @@ class MPCOptimizer:
                 # Evaluate each action: look ahead to find best
                 best_action = MODE_IDLE
                 best_cost = float("inf")
-                future_solar = q_solar[i:] if q_solar else None
-                future_residual = q_residual[i:] if q_residual else None
-                future_occupancy = q_occupancy[i:] if q_occupancy else None
+                # _evaluate_action reads no further than the lookahead (at least
+                # LOOKAHEAD_BASE_BLOCKS), so longer slices only cost copies
+                ahead = slice(i, i + self._lookahead_blocks)
+                future_solar = q_solar[ahead] if q_solar else None
+                future_residual = q_residual[ahead] if q_residual else None
+                if glow is not None:
+                    # A run the plan stopped earlier: its afterglow replaces the real room's
+                    future_residual = [
+                        self._afterglow(glow_elapsed + j * dt_minutes, glow) for j in range(self._lookahead_blocks)
+                    ]
+                future_occupancy = q_occupancy[ahead] if q_occupancy else None
+                future_outdoor = T_outdoor_series[ahead]
+                future_heat = heat_target_series[ahead]
+                future_cool = cool_target_series[ahead]
+                if leads is not None:
+                    future_heat, future_cool = visible_heat_cool(
+                        future_heat, future_cool, leads, i, slow_heat=slow_heat
+                    )
                 for action in available:
                     cost = self._evaluate_action(
                         action,
@@ -242,14 +370,15 @@ class MPCOptimizer:
                         T_out,
                         heat_tgt,
                         cool_tgt,
-                        T_outdoor_series[i:],
-                        heat_target_series[i:],
-                        cool_target_series[i:],
+                        future_outdoor,
+                        future_heat,
+                        future_cool,
                         dt_minutes,
                         future_solar=future_solar,
                         future_residual=future_residual,
                         future_occupancy=future_occupancy,
                         rebound_charge=charge,
+                        heat_run=run,
                     )
                     if self.start_penalty and action == MODE_HEATING and last_action != MODE_HEATING:
                         cost += self.w_comfort * self.start_penalty
@@ -259,20 +388,56 @@ class MPCOptimizer:
 
             deadline = 0
             if best_action != MODE_HEATING and MODE_HEATING in available and not slow_heat:
+                continuing = last_action == MODE_HEATING
                 deadline = self._preheat_deadline(
                     i,
                     current_temp,
                     T_outdoor_series,
                     heat_target_series,
                     dt_minutes,
+                    schedule_heat_series=schedule_heat_series,
+                    goal=heat_goal,
                     q_solar=q_solar,
                     q_occupancy=q_occupancy,
-                    continuing=last_action == MODE_HEATING,
+                    continuing=continuing,
+                    # Waiting stops the radiator run in progress (its afterglow, from now)
+                    # or idles on after one the plan stopped; else the room's own residual
+                    q_residual=q_residual[i:],
+                    glow=run if continuing and run is not None else glow,
+                    glow_elapsed=0.0 if continuing and run is not None else glow_elapsed,
                 )
                 if deadline:
                     best_action = MODE_HEATING
                     if i == 0:
                         preheat_blocks = deadline
+            # Also when the greedy step already cools: a room held at its eco target picks
+            # cooling at the edge, and without the lead the controller's start hysteresis
+            # turned that start down until the lower target was 30 min away
+            if (
+                not deadline
+                and best_action != MODE_HEATING
+                and MODE_COOLING in available
+                and (best_action != MODE_COOLING or i == 0)
+            ):
+                lead = self._precool_deadline(
+                    i,
+                    current_temp,
+                    T_outdoor_series,
+                    cool_target_series,
+                    dt_minutes,
+                    schedule_cool_series=schedule_cool_series,
+                    goal=cool_goal,
+                    q_solar=q_solar,
+                    q_occupancy=q_occupancy,
+                    q_residual=q_residual[i:],
+                    continuing=last_action == MODE_COOLING,
+                    rebound_charge=charge,
+                )
+                if lead:
+                    deadline = lead
+                    best_action = MODE_COOLING
+                    if i == 0:
+                        preheat_blocks = lead
 
             # Compute proportional power fraction for this block
             # Use heat target for heating power, cool target for cooling power
@@ -296,11 +461,10 @@ class MPCOptimizer:
                 # power, so the plan must not show a full-power run (a phantom 1-3 K
                 # overshoot that the cover logic and the prediction line read).
                 horizon = slice(i, i + self._lookahead_blocks)
-                strict = (
-                    max(heat_target_series[horizon])
-                    if best_action == MODE_HEATING
-                    else min(cool_target_series[horizon])
+                near_heat, near_cool = visible_heat_cool(
+                    heat_target_series[horizon], cool_target_series[horizon], leads, i, slow_heat=slow_heat
                 )
+                strict = max(near_heat) if best_action == MODE_HEATING else min(near_cool)
                 pf, pf_mode = self.compute_optimal_power(
                     current_temp,
                     T_out,
@@ -323,10 +487,13 @@ class MPCOptimizer:
                 if best_action == MODE_HEATING:
                     pf = 1.0
                 else:
+                    _, ahead_cool = visible_heat_cool(
+                        [], cool_target_series[i : i + self._lookahead_blocks], leads, i, slow_heat=True
+                    )
                     pf, pf_mode = self.compute_optimal_power(
                         current_temp,
                         T_out,
-                        min(cool_target_series[i : i + self._lookahead_blocks]),
+                        min(ahead_cool),
                         dt_minutes,
                         q_solar=qs,
                         q_residual=qr,
@@ -342,6 +509,19 @@ class MPCOptimizer:
                 Q = -(pf * self.model.Q_cool)
             else:
                 Q = 0.0
+            if best_action == MODE_HEATING:
+                if self._radiator:
+                    # At full power like the tracker's runs (the stored heat follows the run length)
+                    run = ((run[0] if run else 0.0) + dt_minutes, 1.0)
+                    # A restart at low power cannot cool the radiator faster than its afterglow
+                    Q = max(Q, self.model.Q_heat * qr)
+                glow = None
+            else:
+                if run is not None:
+                    glow, glow_elapsed, run = run, 0.0, None
+                if glow is not None:
+                    qr = self._afterglow(glow_elapsed, glow)
+                    glow_elapsed += dt_minutes
             qb, charge = _rebound_step(charge, Q, dt_minutes)
             next_temp = self.model.predict(
                 current_temp,
@@ -369,6 +549,21 @@ class MPCOptimizer:
 
             current_temp = next_temp
 
+        if (
+            self._radiator
+            and initial_mode == MODE_HEATING
+            and actions
+            and actions[0] == MODE_IDLE
+            and MODE_HEATING in actions[1 : 1 + RADIATOR_PAUSE_BLOCKS]
+        ):
+            # A pause of a block or two in a radiator run saves nothing (the heat is in the
+            # radiator either way) and costs a stop and a restart: the IDLE hypothesis is
+            # credited the whole run's afterglow, the plan heats again right after.
+            resume = actions.index(MODE_HEATING, 1)
+            # Unless it heats again for a warmer block the lead does not reach yet (#565)
+            if heat_target_series[resume] <= heat_target_series[0] or self._lead_allows(0, resume):
+                actions[0] = MODE_HEATING
+                power_fractions[0] = power_fractions[resume]
         return MPCPlan(
             actions=actions,
             temperatures=temperatures,
@@ -389,6 +584,11 @@ class MPCOptimizer:
         q_solar: list[float],
         q_occupancy: list[float],
         continuing: bool = False,
+        q_residual: list[float] | None = None,
+        glow: tuple[float, float] | None = None,
+        glow_elapsed: float = 0.0,
+        schedule_heat_series: list[float] | None = None,
+        goal: list[float] | None = None,
     ) -> int:
         """Blocks from *i* to the rising heat target that waiting would miss.
 
@@ -401,18 +601,198 @@ class MPCOptimizer:
         single block switched it off and on at the edge, and a plain "heat until the
         coming target" turned every eco-holding run into a pre-heat hours early.
         0 when no such target exists.
+
+        The wait sees the heat still stored in the system: ``glow`` is the radiator run
+        (minutes, power fraction) waiting would stop, or the one the plan stopped
+        ``glow_elapsed`` minutes ago, else ``q_residual`` (from block *i* on) is the
+        room's own. Without it a radiator that stores enough heat to carry the room to
+        the target was forced on, and the run overshot by the heat it left behind.
+
+        Only a rise of the schedule counts (``schedule_heat_series``, the target without
+        the price shift), and only up to the schedule: the end of an expensive stretch or
+        the start of a cheap one moves the target too, but pre-heating for it in the hours
+        before heated in the expensive hours the shift was meant to skip, or charged
+        outside the cheap ones.
+
+        ``goal`` is ``_preheat_goal`` of the two series; ``optimize`` passes it once per plan.
         """
         n = len(heat_target_series)
         now = heat_target_series[i]
         if self.preheat_max_blocks is not None:
             n = min(n, i + self.preheat_max_blocks + 1)
-        rise = next((j for j in range(i + 1, n) if heat_target_series[j] > max(now, T_room)), None)
+        schedule = schedule_heat_series if schedule_heat_series is not None else heat_target_series
+        if goal is None:
+            goal = _preheat_goal(heat_target_series, schedule)
+        n = min(n, len(goal))
+        start = schedule[i]
+        leads = self.preheat_lead_blocks
+        rise = next(
+            (
+                j
+                for j in range(i + 1, n)
+                if goal[j] > now
+                and schedule[j] > start
+                and goal[j] > T_room
+                and (leads is None or self._lead_allows(i, j))
+            ),
+            None,
+        )
         if rise is None:
             return 0
+        # Blocks after the last rise cannot make the deadline: the forward run stops there
+        last = next(
+            j
+            for j in range(n - 1, i, -1)
+            if goal[j] > now and schedule[j] > start and (leads is None or self._lead_allows(i, j))
+        )
+        residual = q_residual or []
+        # A short run's stored heat is spent within the radiator lookahead (two decay times),
+        # so for a block further away it cannot be the answer: skip the check there
+        if self._radiator and not continuing and rise - i <= self._lookahead_blocks:
+            # A radiator keeps heating the room long after a run: the shortest run started
+            # as late as it still reaches the target leaves the least heat behind the block
+            # (a late start needs a long run, whose stored heat lands after the block). Wait
+            # while a min run started next block still makes it; start now when only one
+            # started now does; when neither does, fall back to heating through below.
+            # Only the coming block counts: one pre-heat run is not meant to hold a later one.
+            block_end = next((j for j in range(rise, n) if goal[j] <= now), n)
+            if self._short_run_reaches(
+                1,
+                i,
+                block_end,
+                now,
+                T_room,
+                T_outdoor_series,
+                goal,
+                dt_minutes,
+                q_solar,
+                q_occupancy,
+                residual,
+                glow,
+                glow_elapsed,
+            ):
+                return 0
+            if self._short_run_reaches(
+                0,
+                i,
+                block_end,
+                now,
+                T_room,
+                T_outdoor_series,
+                goal,
+                dt_minutes,
+                q_solar,
+                q_occupancy,
+                residual,
+                glow,
+                glow_elapsed,
+            ):
+                return rise - i
         wait = max(PREHEAT_CONTINUE_BLOCKS, self.min_run_blocks) if continuing else 1
+        predict = self.model.predict
+        Q_heat = self.model.Q_heat
+        n_solar, n_occupancy, n_residual = len(q_solar), len(q_occupancy), len(residual)
         T = T_room
-        for j in range(i, n - 1):
-            Q = 0.0 if j < i + wait else self.model.Q_heat
+        for j in range(i, last):
+            waiting = j < i + wait
+            Q = 0.0 if waiting else Q_heat
+            if not waiting:
+                qr = 0.0  # full power covers the afterglow (see optimize)
+            elif glow is not None:
+                qr = self._afterglow(glow_elapsed + (j - i + 0.5) * dt_minutes, glow)
+            else:
+                qr = residual[j - i] if j - i < n_residual else 0.0
+            T = predict(
+                T,
+                T_outdoor_series[j],
+                Q,
+                dt_minutes,
+                q_solar=q_solar[j] if j < n_solar else 0.0,
+                q_occupancy=q_occupancy[j] if j < n_occupancy else 0.0,
+                q_residual=qr,
+            )
+            target = goal[j + 1]
+            if (
+                target > now
+                and schedule[j + 1] > start
+                and T < target - PREHEAT_DEADLINE_MARGIN
+                and (leads is None or self._lead_allows(i, j + 1))
+            ):
+                return j + 1 - i
+        return 0
+
+    def _precool_deadline(
+        self,
+        i: int,
+        T_room: float,
+        T_outdoor_series: list[float],
+        cool_target_series: list[float],
+        dt_minutes: float,
+        *,
+        q_solar: list[float],
+        q_occupancy: list[float],
+        q_residual: list[float],
+        continuing: bool,
+        rebound_charge: float | None,
+        schedule_cool_series: list[float] | None = None,
+        goal: list[float] | None = None,
+    ) -> int:
+        """Blocks from *i* to the falling cool target that waiting would miss (mirror of ``_preheat_deadline``).
+
+        The greedy plan sees a lower cool target only ``_lookahead_blocks`` ahead, so a warm
+        room started cooling 30 min before the comfort block and reached it an hour late.
+        Waits one block (a running pre-cool ``PREHEAT_CONTINUE_BLOCKS``), then cools at full
+        power; if that misses a later, lower cool target, the pre-cool starts now. Same lead
+        limit (slider, room switch) and price rule as pre-heating: only a fall of the schedule
+        counts, and only down to the schedule. The run pulls the air down (``Q_fast`` with the
+        rebound charge) like in the EKF's prediction: without it a learned whole-room rate
+        started the run hours early and held the target with short runs until the block.
+        ``goal`` is ``_precool_goal`` of the two series; ``optimize`` passes it once per plan.
+        """
+        n = len(cool_target_series)
+        now = cool_target_series[i]
+        if self.preheat_max_blocks is not None:
+            n = min(n, i + self.preheat_max_blocks + 1)
+        schedule = schedule_cool_series if schedule_cool_series is not None else cool_target_series
+        if goal is None:
+            goal = _precool_goal(cool_target_series, schedule)
+        n = min(n, len(goal))
+        start = schedule[i]
+        leads = self.preheat_lead_blocks
+        if (
+            next(
+                (
+                    j
+                    for j in range(i + 1, n)
+                    if goal[j] < now
+                    and schedule[j] < start
+                    and goal[j] < T_room
+                    and (leads is None or self._lead_allows(i, j))
+                ),
+                None,
+            )
+            is None
+        ):
+            return 0
+        # Blocks after the last fall cannot make the deadline: the forward run stops there
+        last = next(
+            j
+            for j in range(n - 1, i, -1)
+            if goal[j] < now and schedule[j] < start and (leads is None or self._lead_allows(i, j))
+        )
+        wait = max(PREHEAT_CONTINUE_BLOCKS, self._min_run_for(MODE_COOLING)) if continuing else 1
+        T = T_room
+        charge = rebound_charge
+        for j in range(i, last):
+            waiting = j < i + wait
+            Q = 0.0 if waiting else -self.model.Q_cool
+            qb = None
+            if charge is not None:
+                # Unlike the plan, the deadline lets the run pull the air down (as the EKF's own
+                # prediction does): that is when the room sensor reads the target
+                drive = 0.0 if waiting else 1.0
+                qb = mean_rebound(charge, drive, dt_minutes)
+                charge = advance_rebound(charge, drive, dt_minutes)
             T = self.model.predict(
                 T,
                 T_outdoor_series[j],
@@ -420,11 +800,75 @@ class MPCOptimizer:
                 dt_minutes,
                 q_solar=q_solar[j] if j < len(q_solar) else 0.0,
                 q_occupancy=q_occupancy[j] if j < len(q_occupancy) else 0.0,
+                q_residual=(q_residual[j - i] if j - i < len(q_residual) else 0.0) if waiting else 0.0,
+                q_rebound=qb,
+            )
+            target = goal[j + 1]
+            if (
+                target < now
+                and schedule[j + 1] < start
+                and T > target + PREHEAT_DEADLINE_MARGIN
+                and (leads is None or self._lead_allows(i, j + 1))
+            ):
+                return j + 1 - i
+        return 0
+
+    def _short_run_reaches(
+        self,
+        start: int,
+        i: int,
+        n: int,
+        now: float,
+        T_room: float,
+        T_outdoor_series: list[float],
+        heat_target_series: list[float],
+        dt_minutes: float,
+        q_solar: list[float],
+        q_occupancy: list[float],
+        residual: list[float],
+        glow: tuple[float, float] | None,
+        glow_elapsed: float,
+    ) -> bool:
+        """True when a min run starting *start* blocks after *i*, then its afterglow, holds every coming higher target.
+
+        Before the run the room idles on ``glow`` (a run the plan stopped) or its own
+        ``residual``; after it, the run's own afterglow at the learned scale and decay
+        (or what was there before, if larger).
+        """
+        run = (self.min_run_blocks * dt_minutes, 1.0)
+        T = T_room
+        for j in range(i, n - 1):
+            k = j - i
+            before = glow_elapsed + (k + 0.5) * dt_minutes
+            earlier = self._afterglow(before, glow) if glow is not None else residual[k] if k < len(residual) else 0.0
+            if start <= k < start + self.min_run_blocks:
+                Q, qr = self.model.Q_heat, 0.0
+            elif k >= start + self.min_run_blocks:
+                Q = 0.0
+                qr = max(self._afterglow((k - start - self.min_run_blocks + 0.5) * dt_minutes, run), earlier)
+            else:
+                Q, qr = 0.0, earlier
+            T = self.model.predict(
+                T,
+                T_outdoor_series[j],
+                Q,
+                dt_minutes,
+                q_solar=q_solar[j] if j < len(q_solar) else 0.0,
+                q_occupancy=q_occupancy[j] if j < len(q_occupancy) else 0.0,
+                q_residual=qr,
             )
             target = heat_target_series[j + 1]
             if target > now and T < target - PREHEAT_DEADLINE_MARGIN:
-                return j + 1 - i
-        return 0
+                return False
+        return True
+
+    def _lead_allows(self, i: int, j: int) -> bool:
+        """Whether block *i* may already pre-heat (pre-cool) for the target at block *j*."""
+        leads = self.preheat_lead_blocks
+        if leads is None or j >= len(leads):
+            return True
+        lead = leads[j]
+        return lead is None or j - i <= lead
 
     def simulate_plan(
         self,
@@ -500,6 +944,7 @@ class MPCOptimizer:
         future_residual: list[float] | None = None,
         future_occupancy: list[float] | None = None,
         rebound_charge: float | None = None,
+        heat_run: tuple[float, float] | None = None,
     ) -> float:
         """Evaluate the cost of taking an action, looking a few steps ahead.
 
@@ -507,8 +952,12 @@ class MPCOptimizer:
         slow heating systems. For UFH, the HEATING hypothesis synthesizes its
         own post-heating residual afterglow so the cost function values the
         sustained-comfort benefit of pre-heating. Radiator / "" lookahead stays
-        at LOOKAHEAD_BASE_BLOCKS and synthesis is gated off — byte-identical
-        to pre-fix behaviour.
+        at LOOKAHEAD_BASE_BLOCKS.
+
+        Radiators only: with a heating run in progress (``heat_run``, see
+        :meth:`optimize`), the hypotheses that stop it see its afterglow. A HEATING
+        hypothesis sees the afterglow of its own run after the min run, so
+        a radiator run is judged by where its stored heat takes the room.
         """
         lookahead = min(self._lookahead_blocks, len(future_T_outdoor))
         Q = self._action_to_Q(action)
@@ -523,9 +972,13 @@ class MPCOptimizer:
             and self._lookahead_blocks > LOOKAHEAD_BASE_BLOCKS
             and self.min_run_blocks > 0
             and bool(self.heating_system_type)
+            # Radiators judge their own run's afterglow with the learned scale and decay
+            # (below); the profile's synthesis would hide the overshoot a long lookahead shows
+            and not self._radiator
         )
         heating_duration_minutes = self.min_run_blocks * dt_minutes
         run_blocks = self._min_run_for(action)
+        stop_glow = heat_run if action != MODE_HEATING and self._radiator else None
         if action != MODE_IDLE and not synthesis_enabled:
             Q *= self._hypothesis_power_fraction(
                 action,
@@ -539,15 +992,30 @@ class MPCOptimizer:
                 rebound_charge=rebound_charge,
             )
 
+        # Loop invariants as locals: this loop runs ~1500 times per plan
+        radiator = self._radiator
+        heating = action == MODE_HEATING
+        shares_model = synthesis_enabled and self.fast_heater_shares_model
+        predict = self.model.predict
+        Q_heat = self.model.Q_heat
+        w_comfort = self.w_comfort
+        n_solar, n_occupancy, n_residual = len(solar), len(occupancy), len(residual)
+        n_heat, n_cool = len(future_heat_targets), len(future_cool_targets)
+        energy = self.w_energy * abs(Q) / 1000.0 if action != MODE_IDLE else 0.0
+        heat_cap = (
+            future_heat_targets[min(LOOKAHEAD_BASE_BLOCKS, n_heat) - 1] if radiator and future_heat_targets else None
+        )
+        own_run = ((heat_run[0] if heat_run else 0.0) + run_blocks * dt_minutes, 1.0) if heating and radiator else None
+        rebound_steps = self._rebound_cache.setdefault(dt_minutes, {})
         charge = rebound_charge
         synth_pf_sum = 0.0
         for j in range(lookahead):
-            qs = solar[j] if j < len(solar) else 0.0
-            qo = occupancy[j] if j < len(occupancy) else 0.0
+            qs = solar[j] if j < n_solar else 0.0
+            qo = occupancy[j] if j < n_occupancy else 0.0
             # Simulate HVAC for the mode's min run (not just 1 block) to correctly
             # value sustained heating/cooling over the lookahead horizon.
             block_Q = Q if j < run_blocks else 0.0
-            if synthesis_enabled and self.fast_heater_shares_model and j < run_blocks:
+            if shares_model and j < run_blocks:
                 # The learned heating rate is shared with a fast split (beta_h ~10 K/h):
                 # at full power for the whole UFH min run plus afterglow that looked like
                 # a 4 K overshoot, idle won and the room sat 2 K below target for hours.
@@ -579,10 +1047,31 @@ class MPCOptimizer:
                     last_power_fraction=(synth_pf_sum / max(run_blocks, 1) if self.fast_heater_shares_model else 1.0),
                     heating_duration_minutes=heating_duration_minutes,
                 )
+            elif stop_glow is not None:
+                qr = self._afterglow(j * dt_minutes, stop_glow)
+            elif own_run is not None and j >= run_blocks:
+                qr = max(
+                    self._afterglow((j - run_blocks) * dt_minutes, own_run),
+                    residual[j] if j < n_residual else 0.0,
+                )
             else:
-                qr = residual[j] if j < len(residual) else 0.0
-            qb, charge = _rebound_step(charge, block_Q, dt_minutes)
-            T = self.model.predict(
+                qr = residual[j] if j < n_residual else 0.0
+            if heating and block_Q > 0.0 and radiator:
+                # A low-power run still delivers at least the afterglow (see optimize)
+                block_Q = max(block_Q, Q_heat * qr)
+            if charge is None:
+                qb = None
+            else:
+                # _rebound_step, memoized: every hypothesis of a block decays the same charge
+                step = rebound_steps.get(charge)
+                if step is None:
+                    step = rebound_steps[charge] = (
+                        mean_rebound(charge, 0.0, dt_minutes),
+                        advance_rebound(charge, 0.0, dt_minutes),
+                    )
+                qb = step[0] if block_Q == 0.0 else None
+                charge = step[1]
+            T = predict(
                 T,
                 future_T_outdoor[j],
                 block_Q,
@@ -595,17 +1084,22 @@ class MPCOptimizer:
             # Clamp temperature in lookahead to prevent cost explosion
             # from implausible model predictions
             T = max(temp_lo, min(temp_hi, T))
-            h_tgt = future_heat_targets[j] if j < len(future_heat_targets) else heat_target
-            c_tgt = future_cool_targets[j] if j < len(future_cool_targets) else cool_target
+            h_tgt = future_heat_targets[j] if j < n_heat else heat_target
+            c_tgt = future_cool_targets[j] if j < n_cool else cool_target
+            if heat_cap is not None and j >= LOOKAHEAD_BASE_BLOCKS:
+                # The longer radiator lookahead is for the run's own afterglow, not for
+                # targets rising later: pre-heating stays with the deadline and its cap
+                # (preheat_max_blocks, the per-room switch #478)
+                h_tgt = min(h_tgt, heat_cap)
             # Dead-band-aware comfort cost: zero inside the band
             if T < h_tgt:
-                total_cost += self.w_comfort * (T - h_tgt) ** 2
+                total_cost += w_comfort * (T - h_tgt) ** 2
             elif T > c_tgt:
-                total_cost += self.w_comfort * (T - c_tgt) ** 2
+                total_cost += w_comfort * (T - c_tgt) ** 2
             # else: inside dead band, no comfort cost
             # Energy cost: proportional to HVAC power for min_run blocks
             if j < run_blocks and action != MODE_IDLE:
-                total_cost += self.w_energy * abs(Q) / 1000.0
+                total_cost += energy
 
         return total_cost
 
@@ -652,6 +1146,27 @@ class MPCOptimizer:
         while the room heated further.
         """
         return min(self.temp_min, T_start - CLAMP_HEADROOM_K), max(self.temp_max, T_start + CLAMP_HEADROOM_K)
+
+    @property
+    def _radiator(self) -> bool:
+        """Learned residual heat and the early stop apply to radiator rooms only."""
+        return self.heating_system_type == HEATING_SYSTEM_RADIATOR
+
+    def _afterglow(self, elapsed_minutes: float, run: tuple[float, float]) -> float:
+        """Residual heat fraction *elapsed_minutes* after a run of (minutes, power fraction) stopped.
+
+        Memoized per optimizer: the plan asks for the same few runs at block multiples
+        thousands of times (lookahead x actions x blocks), which tripled ``optimize``.
+        """
+        key = (elapsed_minutes, run)
+        cached = self._glow_cache.get(key)
+        if cached is None:
+            minutes, pf = run
+            cached = compute_residual_heat(
+                elapsed_minutes, self.heating_system_type, pf, minutes, self.residual_scale, self.residual_tau
+            )
+            self._glow_cache[key] = cached
+        return cached
 
     def _min_run_for(self, mode: str) -> int:
         """Minimum run in blocks for *mode*."""

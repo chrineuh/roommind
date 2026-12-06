@@ -27,6 +27,14 @@ def test_sonoff_rejects_zero_162():
     assert d.counters.rejected == 1
 
 
+def test_a_silent_refusal_keeps_the_setpoint_without_error_619():
+    w, d = _one("generic_split_ac", quirks=[{"type": "reject_values", "values": [16], "silent": True}])
+    d.call("set_temperature", {"temperature": 29, "hvac_mode": "heat"}, w.now)
+    res = d.call("set_temperature", {"temperature": 16}, w.now + 1)
+    assert res.ok and not res.changed
+    assert d.target == 29 and d.counters.rejected == 0
+
+
 def test_midea_set_temperature_right_after_mode_turns_off_337():
     w, d = _one("midea_ac_lan")
     d.call("set_hvac_mode", {"hvac_mode": "cool"}, w.now)
@@ -65,6 +73,41 @@ def test_battery_trv_goes_offline_when_held_off_183():
     run(w, 1900)
     assert not d.available and d.state(w.now) == "unavailable"
     assert not d.call("set_hvac_mode", {"hvac_mode": "heat"}, w.now).ok
+
+
+def test_lost_off_shows_off_while_the_trv_heats_on():
+    w, d = _one("tuya_trv_lost_off", temp=19.0)
+    w.ha_started(w.now)
+    run(w, 30)
+    d.call("set_temperature", {"temperature": 34.5, "hvac_mode": "heat"}, w.now)
+    d.call("set_temperature", {"temperature": 5.0}, w.now)
+    d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now)
+    assert d.state(w.now) == "off"  # first off before after_s goes through
+    d.call("set_temperature", {"temperature": 34.5, "hvac_mode": "heat"}, w.now)
+    run(w, 108000)
+    d.call("set_temperature", {"temperature": 5.0}, w.now)
+    d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now)
+    run(w, 120)
+    attrs = d.attributes(w.now)
+    assert d.state(w.now) == "off" and attrs["temperature"] == 5.0
+    assert d.hvac_mode == "heat" and d.target == 34.5 and attrs["hvac_action"] == "heating"
+    run(w, 2220)
+    assert d.attributes(w.now)["temperature"] == 34.5 and d.state(w.now) == "off"
+    d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now)
+    assert d.hvac_mode == "off" and d.state(w.now) == "off"
+    assert d.attributes(w.now)["hvac_mode"] == "off"
+
+
+def test_lost_off_ends_when_the_trv_is_switched_on():
+    w, d = _one("tuya_trv_lost_off", temp=19.0)
+    w.ha_started(w.now)
+    run(w, 108030)
+    d.call("set_temperature", {"temperature": 34.5, "hvac_mode": "heat"}, w.now)
+    d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now)
+    assert d.state(w.now) == "off" and d.hvac_mode == "heat"
+    # Unchanged on the device, still the integration shows it in heat again
+    d.call("set_temperature", {"temperature": 34.5, "hvac_mode": "heat"}, w.now)
+    assert d.state(w.now) == "heat" and d.attributes(w.now)["hvac_mode"] == "heat"
 
 
 def test_sonoff_unavailable_after_ha_start():
@@ -285,3 +328,73 @@ def test_split_ac_max_output_caps_the_eco_mode():
     d.call("set_temperature", {"temperature": 16, "hvac_mode": "cool"}, w.now)
     run(w, 600)
     assert d.modulation == pytest.approx(0.35)
+
+
+def test_tado_x_falls_back_to_its_setpoint_after_switching_on():
+    w, d = _one("tado_x_matter")
+    d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now)
+    d.call("set_temperature", {"temperature": 5}, w.now)
+    d.call("set_hvac_mode", {"hvac_mode": "heat"}, w.now)
+    d.call("set_temperature", {"temperature": 29, "hvac_mode": "heat"}, w.now)
+    assert d.target == 29
+    run(w, 10)
+    assert d.hvac_mode == "heat" and d.target == 5
+    d.call("set_temperature", {"temperature": 29}, w.now)
+    run(w, 10)
+    assert d.target == 29
+
+
+def test_zha_trvzb_shows_the_written_setpoint_then_its_own_589():
+    w, d = _one("sonoff_trvzb_zha")
+    assert d.step_size is None and d.attributes(w.now)["target_temp_step"] is None
+    d.call("set_temperature", {"temperature": 23.9, "hvac_mode": "heat"}, w.now)
+    assert d.target == 23.5 and d.attributes(w.now)["temperature"] == 23.9
+    run(w, 70)
+    assert d.attributes(w.now)["temperature"] == 23.5
+    d.call("set_temperature", {"temperature": 21.0}, w.now)
+    w.apply_action("device.manual", {"entity_id": "climate.d", "temperature": 22.5}, w.now)
+    assert d.attributes(w.now)["temperature"] == 22.5
+
+
+def test_daikin_reads_back_the_setpoint_it_holds_620():
+    w, d = _one(
+        "generic_split_ac", capabilities={"min_temp": 7, "max_temp": 35}, quirks=[{"type": "setpoint_limit", "max": 31}]
+    )
+    d.call("set_temperature", {"temperature": 34, "hvac_mode": "heat"}, w.now)
+    assert d.target == 31 and d.attributes(w.now)["temperature"] == 31
+    d.call("set_temperature", {"temperature": 24}, w.now)
+    assert d.target == 24
+
+
+def test_gree_shows_the_sent_setpoint_then_the_one_it_keeps_617():
+    w, d = _one(
+        "generic_split_ac",
+        capabilities={"min_temp": 8},
+        quirks=[{"type": "setpoint_limit", "min": 16, "report_after_s": 60}],
+    )
+    d.call("set_temperature", {"temperature": 8}, w.now)
+    d.call("set_hvac_mode", {"hvac_mode": "off"}, w.now)
+    assert d.target == 16 and d.attributes(w.now)["temperature"] == 8
+    run(w, 70)
+    assert d.attributes(w.now)["temperature"] == 16
+
+
+def test_device_hang_lasts_its_duration_and_survives_a_restart_567():
+    w, _ = _one("generic_trv")
+    w.apply_action("device.hang", {"entity_id": "climate.d", "for": 600}, w.now)
+    assert w.hang_remaining("climate.d", w.now) == 600
+    assert w.hang_remaining("climate.d", w.now + 599) == 1
+    assert w.hang_remaining("climate.d", w.now + 600) == 0
+    w2, _ = _one("generic_trv")
+    w2.restore(w.snapshot())
+    assert w2.hang_remaining("climate.d", w.now) == 600
+
+
+def test_device_hang_needs_a_duration_and_a_device_567():
+    from roommind_sim.world import WorldError
+
+    w, _ = _one("generic_trv")
+    with pytest.raises(WorldError):
+        w.apply_action("device.hang", {"entity_id": "climate.d"}, w.now)
+    with pytest.raises(WorldError):
+        w.apply_action("device.hang", {"entity_id": "climate.none", "for": 60}, w.now)

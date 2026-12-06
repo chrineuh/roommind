@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import timedelta
 from functools import partial
 from typing import Any
 
+from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.components.persistent_notification import async_create as async_create_notification
 from homeassistant.components.persistent_notification import async_dismiss as async_dismiss_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
 
 from .const import (
     AC_COOLING_BOOST_TARGET,
@@ -22,16 +25,23 @@ from .const import (
     CLIMATE_MODE_COOL_ONLY,
     CLIMATE_MODE_HEAT_ONLY,
     COMPRESSOR_STATE_SETTLE_SECONDS,
+    DEFAULT_CO2_THRESHOLD,
     DEFAULT_COMFORT_COOL,
     DEFAULT_COMFORT_HEAT,
     DEFAULT_ECO_COOL,
     DEFAULT_ECO_HEAT,
+    DEFAULT_OUTDOOR_COOLING_MIN,
     DEFAULT_OUTDOOR_HEATING_MAX,
     DEFAULT_PRESENCE_PREHEAT_MINUTES,
     DOMAIN,
     HEATING_BOOST_TARGET,
+    HEATING_SYSTEM_RADIATOR,
     HISTORY_ROTATE_CYCLES,
     HISTORY_WRITE_CYCLES,
+    HUMIDITY_DEVICE_MIN_OFF_MINUTES,
+    HUMIDITY_DEVICE_MIN_RUN_MINUTES,
+    MASTER_OFF_MODE_TEMPERATURE,
+    MASTER_TEMPERATURE_TOLERANCE,
     MAX_PREDICTION_DELTA,
     MAX_SENSOR_STALENESS,
     MAX_TARGET_TEMP,
@@ -44,33 +54,53 @@ from .const import (
     OUTDOOR_UNAVAILABLE_NOTIFY_CYCLES,
     OVERRIDE_CUSTOM,
     OVERRIDE_TURN_ON_REFRESH_DELAY_S,
+    PRESENCE_OVERRIDE_END,
+    PRESENCE_OVERRIDE_END_DELAY_S,
+    PRESENCE_OVERRIDE_PAUSE,
     PRESENCE_PREHEAT_MAX_MINUTES,
     PRESENCE_PREHEAT_MIN_CONFIDENCE,
+    ROOM_FAN_MIN_OFF_MINUTES,
+    ROOM_FAN_MIN_RUN_MINUTES,
     SCHEDULE_STATE_ON,
+    TARGET_REASON_AWAY,
+    TARGET_REASON_OVERRIDE,
+    TARGET_REASON_VACANT,
+    TARGET_REASON_VACATION,
     THERMAL_SAVE_CYCLES,
     UPDATE_INTERVAL,
     TargetTemps,
+    async_device_call,
     build_override_live,
     is_override_active,
     is_override_suppressed,
     make_roommind_context,
+    presence_override_mode,
 )
-from .control.direct_valve import async_release_orphaned_valves, async_release_valve, held_opening
+from .control.direct_valve import (
+    async_release_orphaned_valves,
+    async_release_valve,
+    held_off_opening,
+    held_opening,
+)
 from .control.mpc_controller import (
     DEFAULT_OUTDOOR_TEMP_FALLBACK,
     MPCController,
     ac_heating_excluded,
     async_idle_device,
+    boost_cap_ha,
     check_acs_can_heat,
     get_can_heat_cool,
     infer_running_mode,
     is_hold_throttled,
     is_mpc_active,
+    setback_limits,
 )
-from .control.residual_heat import mean_rebound
+from .control.residual_heat import compute_residual_heat, mean_rebound, residual_tau
 from .control.solar import compute_q_solar_norm
 from .control.thermal_model import RoomModelManager
 from .managers.ac_coil_dry_manager import AcCoilDryManager, CoilDryRoomResult
+from .managers.ac_dry_manager import AcDryManager, AcDryRoomResult, dry_stop_temp
+from .managers.air_quality_manager import AirQualityTracker, VentilationController
 from .managers.arrival_predictor import (
     DEFAULT_NEAR_KM,
     DEFAULT_TRIP_KM,
@@ -80,6 +110,7 @@ from .managers.arrival_predictor import (
 )
 from .managers.boiler_release import BoilerReleaseManager, ReleaseConfig, RoomHeatDemand
 from .managers.compressor_group_manager import (
+    UNIFORM_MODE_CONFLICTS,
     CompressorGroupConfig,
     CompressorGroupManager,
     CompressorGroupState,
@@ -90,8 +121,25 @@ from .managers.device_setpoint_tracker import DeviceSetpointTracker
 from .managers.ekf_training_manager import EkfTrainingManager
 from .managers.head_offset_tracker import HeadOffsetTracker
 from .managers.heat_source_orchestrator import HeatSourcePlan, evaluate_heat_sources
-from .managers.mold_manager import MoldManager
-from .managers.residual_heat_tracker import AcReboundTracker, ResidualHeatTracker
+from .managers.humidity_manager import (
+    HUMIDITY_HIGH,
+    HUMIDITY_LOW,
+    HumidityTracker,
+    humidity_device_claims,
+    humidity_limits,
+    humidity_regulated,
+)
+from .managers.mold_manager import MoldManager, room_mold_settings
+from .managers.price_manager import PriceManager
+from .managers.recent_temps import RECENT_WINDOW_S, RecentTemps
+from .managers.residual_heat_tracker import (
+    AcReboundTracker,
+    AfterglowReading,
+    ResidualHeatLearner,
+    ResidualHeatTracker,
+)
+from .managers.room_fan_manager import RoomFanTracker, room_fan_claims
+from .managers.solar_sensor_manager import RoomSolar, SolarSensorManager
 from .managers.valve_manager import ValveManager
 from .managers.weather_manager import WeatherManager
 from .managers.window_manager import WindowManager
@@ -101,6 +149,7 @@ from .utils.device_utils import (
     configured_valves,
     get_ac_eids,
     get_all_entity_ids,
+    get_coil_dry_config,
     get_direct_setpoint_eids,
     get_setpoint_offset,
     get_setpoint_offsets,
@@ -109,18 +158,23 @@ from .utils.device_utils import (
     room_contributes_to_group,
 )
 from .utils.history_store import HistoryStore
-from .utils.presence_utils import is_room_vacant
+from .utils.presence_utils import PRESENCE_AWAY, PRESENCE_HOME, is_room_vacant, presence_state
+from .utils.price_utils import PriceSignal
 from .utils.schedule_utils import (
+    away_target_temps,
     band_in_force,
     cap_to_eco,
-    next_schedule_change,
+    override_until_for_room,
+    price_shifted,
     resolve_schedule_index,
     set_band_sides,
 )
 from .utils.sensor_utils import read_sensor_value
-from .utils.temp_utils import celsius_delta_to_ha, ha_temp_to_celsius, ha_temp_unit_str
+from .utils.temp_utils import celsius_delta_to_ha, celsius_to_ha_temp, ha_temp_to_celsius, ha_temp_unit_str
 
 _LOGGER = logging.getLogger(__name__)
+
+_OVERRIDE_CLEARED = {"override_heat": None, "override_cool": None, "override_until": None, "override_type": None}
 
 
 def _get_area_name(hass: HomeAssistant, area_id: str) -> str:
@@ -144,13 +198,58 @@ ROOM_ENTITY_SUFFIXES = (
     "_climate_control",
     "_cover_auto",
     "_cover_paused",
+    "_air_quality",
 )
 # Suffixes only valid when the room has covers configured.
 COVER_ENTITY_SUFFIXES = ("_cover_auto", "_cover_paused")
+# Suffixes only valid when the room has a CO2 or VOC sensor (#267).
+AIR_QUALITY_ENTITY_SUFFIXES = ("_air_quality",)
+
+
+def has_air_quality_sensor(room: dict) -> bool:
+    """Whether a room judges its air (CO2 or VOC sensor, not outdoor) and gets the air quality entity."""
+    return bool(room.get("co2_sensor") or room.get("voc_sensor")) and not room.get("is_outdoor", False)
+
+
 # Device states in which a compressor can be running (fan_only and off do not run it)
 _COMPRESSOR_STATES = ("heat", "cool", "heat_cool", "auto", "dry")
 # hvac modes in which an AC's reading teaches the learned sensor offset (HeadOffsetTracker)
 _HEAD_OFFSET_HVAC_MODES = ("heat", "cool", "heat_cool", "auto")
+
+
+def _within_boost_cap(setpoint: float, cap: float | None, floor: float, hi: float | None = None) -> float:
+    """A displayed heating setpoint trimmed like the sent one: to the device's cap, never below *floor* (#507).
+
+    A *floor* at or above max_temp (*hi*) still gets the cap, the send does too (``below_max_temp``, #544).
+    """
+    if cap is None:
+        return setpoint
+    setpoint = min(setpoint, max(cap, floor))
+    return cap if hi is not None and setpoint >= hi else setpoint
+
+
+def _within_device_range(setpoint: float, lo: float | None, hi: float | None, cap: float | None = None) -> float:
+    """A displayed direct setpoint (target + offset) within the device's min_temp/max_temp, as sent.
+
+    At or above max_temp the send gets the device's boost cap (``below_max_temp``, #544).
+    """
+    if hi is not None and setpoint >= hi:
+        setpoint = cap if cap is not None else hi
+    if lo is not None:
+        setpoint = max(setpoint, lo)
+    return setpoint
+
+
+def _uniform_mode(state: Any) -> str | None:
+    """The mode a unit holds on the shared circuit; heat_cool/auto by what it is doing (#533)."""
+    if state is None:
+        return None
+    if state.state in ("heat_cool", "auto"):
+        action = state.attributes.get("hvac_action")
+        return {"heating": "heat", "preheating": "heat", "cooling": "cool", "drying": "dry", "fan": "fan_only"}.get(
+            action
+        )
+    return str(state.state)
 
 
 def _setpoint_side(attr: str, state: Any, device_type: str, climate_mode: str) -> str | None:
@@ -190,6 +289,38 @@ def _match_room_entity(parts: str, rooms: dict) -> tuple[str, str] | None:
             if parts == f"{area_id}{suffix}":
                 return area_id, suffix
     return None
+
+
+_NO_AIR_QUALITY: dict[str, Any] = {
+    "co2": None,
+    "voc": None,
+    "air_quality_bad": False,
+    "air_quality_reason": None,
+    "ventilation_active": False,
+}
+
+_NO_HUMIDITY_CONTROL: dict[str, Any] = {
+    "humidity_high": False,
+    "humidity_low": False,
+    "humidity_ventilate": False,
+    "humidity_vent_blocked": False,
+    "dehumidifier_active": False,
+    "humidifier_active": False,
+    "ac_dry_active": False,
+    "ac_dry_entities": [],
+}
+
+
+# Modes of a master that runs (or just ran) the cooling side
+_MASTER_COOLING_MODES = ("cool", "dry", "fan_only")
+
+
+def _takes_setpoint(state: Any) -> bool:
+    """Whether a climate entity takes a target temperature."""
+    try:
+        return bool(int(state.attributes.get("supported_features") or 0) & ClimateEntityFeature.TARGET_TEMPERATURE)
+    except (TypeError, ValueError):
+        return False
 
 
 def _orchestrated_training_power(heat_source_plan: HeatSourcePlan) -> float:
@@ -238,10 +369,16 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._valve_manager = ValveManager(hass)
         # Mold risk tracking
         self._mold_manager = MoldManager(hass)
+        self._price_manager = PriceManager(hass)
         # Residual heat tracking (heating → idle transition)
         self._residual_tracker = ResidualHeatTracker()
+        self._afterglow_reading = AfterglowReading()
+        # Learns each room's residual scale from the afterglow after every run
+        self._residual_learner = ResidualHeatLearner()
         # AC rebound charge (air pulled below the building mass while cooling)
         self._rebound_tracker = AcReboundTracker()
+        # Inputs the model learned from this cycle, recorded for the analytics backtest
+        self._model_inputs: dict[str, dict[str, float]] = {}
         # Offset of each AC's own sensor from the room sensor while it runs (setpoints in the device's frame)
         self._head_offsets = HeadOffsetTracker()
         # Setpoints changed on the devices themselves, taken over as an override where the room opts in (#259).
@@ -266,8 +403,16 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._arrival_source: dict[str, str] = {}
         self._preheating: set[str] = set()
         self._trip_rooms: set[str] = set()
+        # Refresh when a master's start delay or run-on ends (group id -> cancel)
+        self._master_delay_timers: dict[str, Callable[[], None]] = {}
+        # Groups whose master refused a setpoint, warned about once
+        self._master_setpoint_warned: set[str] = set()
+        # Rooms whose group master held back their heat last cycle (residual heat sees them idle)
+        self._supply_withheld_rooms: set[str] = set()
         # AC evaporator drying (anti-odour): bounded fan run after cooling
         self._coil_dry_manager = AcCoilDryManager(hass)
+        # ACs in dry while a room is too humid and needs neither heating nor cooling (#440)
+        self._ac_dry = AcDryManager(hass)
         # Heat source orchestration state (per room)
         self._heat_source_states: dict[str, str] = {}
         # Track which rooms already have entity platform entities registered
@@ -282,6 +427,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._mode_seeded: set[str] = set()
         # Sensor dropout fallback: last valid temperature per room
         self._last_valid_temps: dict[str, tuple[float, float]] = {}  # {area_id: (celsius, monotonic_ts)}
+        self.recent_temps = RecentTemps()
         # Startup guard: rooms with at least one valid temperature reading since
         # coordinator start. Full Control rooms send no device commands until then
         # (prevents the off/on bounce after HA restart while sensors are unavailable).
@@ -296,14 +442,45 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._block_temp_warned: set[tuple[str, str, str]] = set()
         # monotonic time at which the override entity seeded an override per room (#447)
         self._override_seeded_at: dict[str, float] = {}
+        # area_id -> since when the house has been empty under an armed override (presence_ends_override)
+        self._override_away_since: dict[str, float] = {}
         # Rooms whose devices the next cycle switches off (room climate entity set to off)
         self._rooms_to_switch_off: set[str] = set()
+        # Rooms deleted in the panel: devices and last targets, switched off by the next cycle
+        self._deleted_rooms_to_switch_off: dict[str, tuple[list[dict], TargetTemps]] = {}
         # Rooms off through their climate entity: their valves go back without the room target (#413)
         self._rooms_switched_off: set[str] = set()
+        # Zone of no room woken for a group's master (#135), per group; switched off with the master
+        self._woken_zones: dict[str, str] = {}
+        # Per uniform-mode group, the way a room already started it this cycle (#533)
+        self._uniform_claims: dict[str, str] = {}
         self._switch_entity_areas: set[str] = set()
         self._climate_control_switch_areas: set[str] = set()
         self._binary_sensor_entity_areas: set[str] = set()
+        self._air_quality_entity_areas: set[str] = set()
         self._climate_entity_areas: set[str] = set()
+        # Air quality per room (CO2/VOC with hysteresis) and the ventilation RoomMind runs for it (#267)
+        self._air_quality = AirQualityTracker()
+        self._ventilation = VentilationController(hass)
+        # Humidity limits per room and the dehumidifiers/humidifiers RoomMind runs (#518, #526)
+        self._humidity = HumidityTracker()
+        self._humidity_devices = VentilationController(
+            hass,
+            label="Humidity device",
+            min_run_s=HUMIDITY_DEVICE_MIN_RUN_MINUTES * 60,
+            min_off_s=HUMIDITY_DEVICE_MIN_OFF_MINUTES * 60,
+        )
+        self._humidity_vent_rooms_saved: list[str] = []
+        self._solar_sensors = SolarSensorManager(hass)
+        self._room_solar: dict[str, RoomSolar] = {}
+        # Room fans RoomMind runs while it heats or cools the room (#266)
+        self._room_fan = RoomFanTracker()
+        self._room_fans = VentilationController(
+            hass,
+            label="Room fan",
+            min_run_s=ROOM_FAN_MIN_RUN_MINUTES * 60,
+            min_off_s=ROOM_FAN_MIN_OFF_MINUTES * 60,
+        )
         # Per-entity cache of schedule blocks; fallback when schedule.get_schedule fails (#308)
         self._schedule_blocks_cache: dict[str, dict] = {}
         # Entity platform callbacks, set by platform async_setup_entry
@@ -345,6 +522,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
         # Load compressor groups from settings (every cycle, cheap)
         self._compressor_manager.load_groups(settings.get("compressor_groups", []))
+        self._uniform_claims.clear()
+        self._seed_uniform_modes()
 
         # Load thermal model and valve actuation data from store (once)
         if not self._model_loaded:
@@ -355,9 +534,18 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 self._cover_orchestrator._model_manager = self._model_manager
             self._valve_manager.load_actuation_data(settings.get("valve_last_actuation", {}))
             self._coil_dry_manager.load_state(settings.get("coil_dry_state", {}))
+            self._ac_dry.load_state(settings.get("ac_dry_state", {}))
             self._head_offsets.load_state(settings.get("ac_head_offsets", {}))
             self._release_manager.load_thermal(settings.get("boiler_thermal", {}))
             self._arrivals.load_state(settings.get("arrival_history", {}))
+            setback_limits.load_state(settings.get("setback_limits", {}), self.hass.config.units.temperature_unit)
+            self._ventilation.load_state(settings.get("ventilation_state", {}))
+            self._humidity_devices.load_state(settings.get("humidity_device_state", {}))
+            self._humidity.load_venting_rooms(settings.get("humidity_vent_rooms", []))
+            self._humidity_vent_rooms_saved = self._humidity.vented_rooms()
+            self._solar_sensors.load_state(settings.get("solar_sensor_state", {}))
+            self._room_fans.load_state(settings.get("room_fan_state", {}))
+            self._mold_manager.load_state(settings.get("mold_notify_state", {}))
             self._model_loaded = True
 
         # Initialize history store (once)
@@ -367,8 +555,9 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         room_states: dict[str, dict] = {}
         self._observe_presence(settings, rooms)
 
-        # Read weather forecast once for all rooms
+        # Read weather forecast and electricity price once for all rooms
         outdoor_forecast = await self._weather_manager.async_read_forecast(settings)
+        await self._price_manager.async_update(settings, self._async_load_price_history)
 
         # Update cover orchestrator with cloud forecast for solar trajectory prediction
         self._cover_orchestrator.set_cloud_series(WeatherManager.extract_cloud_series(outdoor_forecast))
@@ -388,15 +577,23 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         )
 
         await self._async_switch_resting_rooms_off(stored_rooms, rooms, settings)
+        await self._async_switch_deleted_rooms_off(settings)
         for area_id, room in rooms.items():
-            # Live, not this cycle's snapshot: an area deleted while the cycle awaited another room
-            if not rooms_with_area(self.hass, {area_id: room}):
+            # Live, not this cycle's snapshot: an area or room deleted while the cycle awaited another room
+            if not rooms_with_area(self.hass, {area_id: room}) or store.get_room(area_id) is None:
                 continue
             try:
                 room_state = await self._async_process_room(room, settings, outdoor_forecast)
-                room_states[area_id] = room_state
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Room '%s': processing failed, skipping", area_id)
+                continue
+            if not self._room_still_runs(area_id):
+                continue
+            room_states[area_id] = room_state
+
+        await self._async_reconcile_ventilation(settings, room_states)
+        await self._async_reconcile_humidity_devices(settings, room_states)
+        await self._async_reconcile_room_fans(settings, room_states)
 
         # Control master devices based on aggregate room demand
         await self._async_control_master_devices(room_states, rooms, settings)
@@ -411,11 +608,15 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         except Exception:  # noqa: BLE001
             _LOGGER.warning("Releasing unconfigured valves failed", exc_info=True)
 
+        await self._async_record_recent_temps(room_states)
+
         # Record to history store (throttled)
         learning_disabled = set(settings.get("learning_disabled_rooms", []))
         self._history_write_count += 1
         if self._history_write_count >= HISTORY_WRITE_CYCLES and self._history_store:
             self._history_write_count = 0
+            # From the forecast slot where there is one: an Octopus event entity's state is a time
+            price_now = self._price_manager.signal.price_at(time.time()) if self._price_manager.signal else None
             for area_id, rs in room_states.items():
                 if area_id in learning_disabled:
                     continue
@@ -446,6 +647,14 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                             "humidity": rs.get("current_humidity"),
                             "heat_target": rs.get("heat_target"),
                             "cool_target": rs.get("cool_target"),
+                            "target_reason": rs.get("target_reason", ""),
+                            "mold_boost": rs.get("mold_boost") or "",
+                            "price": price_now if price_now is not None else "",
+                            "price_level": rs.get("price_level") or "",
+                            # Signed like the heat side; a cool-only room moves its cool side the other way
+                            "price_shift": (rs.get("price_shift_heat") or -(rs.get("price_shift_cool") or 0.0)) or "",
+                            "co2": rs.get("co2"),
+                            **self._model_inputs.get(area_id, {}),
                         },
                     )
                 except Exception:  # noqa: BLE001
@@ -479,7 +688,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                                 self.outdoor_temp_effective,
                                 Q,
                                 3.0,
-                                q_solar=self._current_q_solar * rs.get("shading_factor", 1.0),
+                                q_solar=(
+                                    self._current_q_solar * rs.get("shading_factor", 1.0)
+                                    if rs.get("solar_input") is None
+                                    else rs["solar_input"]
+                                ),
                                 q_rebound=mean_rebound(
                                     self._rebound_tracker.get_charge(area_id), model.cooling_drive(Q), 3.0
                                 ),
@@ -496,6 +709,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._thermal_save_count += 1
         if self._thermal_save_count >= THERMAL_SAVE_CYCLES:
             self._thermal_save_count = 0
+            self._note_confidence_days(room_states)
             await store.async_save_thermal_data(self._model_manager.to_dict())
 
         # Rotate history periodically
@@ -525,7 +739,15 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
         # Against every stored room: a resting room keeps what it learned (#494)
         self._head_offsets.prune(set(build_rooms_devices_map(stored_rooms)))
+        self._mold_manager.prune(set(stored_rooms))
+        if self._mold_manager.dirty:
+            await store.async_save_settings({"mold_notify_state": self._mold_manager.get_state()})
+            self._mold_manager.dirty = False
         self.device_setpoints.prune(set(build_rooms_devices_map(stored_rooms)))
+        setback_limits.prune(set(build_rooms_devices_map(stored_rooms)))
+        if setback_limits.dirty:
+            await store.async_save_settings({"setback_limits": setback_limits.get_state()})
+            setback_limits.dirty = False
         # Persist learned AC sensor offsets (piggyback on thermal save cycle)
         if self._head_offsets.dirty and self._thermal_save_count == 0:
             await store.async_save_settings({"ac_head_offsets": self._head_offsets.get_state()})
@@ -549,6 +771,18 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         if self._coil_dry_manager.state_dirty:
             await store.async_save_settings({"coil_dry_state": self._coil_dry_manager.get_state()})
             self._coil_dry_manager.state_dirty = False
+        self._ac_dry.prune(set(build_rooms_devices_map(stored_rooms)))
+        if self._ac_dry.state_dirty:
+            await store.async_save_settings({"ac_dry_state": self._ac_dry.get_state()})
+            self._ac_dry.state_dirty = False
+
+        # Sun sensors: a calibration, a new sensor or a found position is saved at once,
+        # the learned profile with the thermal data
+        self._solar_sensors.prune(set(stored_rooms))
+        if self._solar_sensors.dirty or (self._solar_sensors.learned and self._thermal_save_count == 0):
+            await store.async_save_settings({"solar_sensor_state": self._solar_sensors.get_state()})
+            self._solar_sensors.dirty = False
+            self._solar_sensors.learned = False
 
         self.rooms = room_states
         return {"rooms": room_states}
@@ -657,12 +891,12 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         sensor_id = settings.get("outdoor_temp_sensor") or "(not configured)"
         weather_eid = settings.get("weather_entity") or "(not configured)"
         message = (
-            "RoomMind cannot read an outdoor temperature. Thermal model "
-            "learning is paused for all rooms until a valid source returns.\n\n"
+            "RoomMind gets no outdoor temperature, so learning is paused in every "
+            "room until one arrives again.\n\n"
             f"• Outdoor sensor: `{sensor_id}`\n"
             f"• Weather entity: `{weather_eid}`\n\n"
-            "Check that the sensor is online or configure a weather entity in "
-            "Settings → Outdoor."
+            "Check that the sensor reports values, or set a weather forecast in "
+            "RoomMind under Settings › Sensors & data sources."
         )
         _LOGGER.warning(
             "Outdoor temperature unavailable for %d cycles — EKF learning paused",
@@ -671,7 +905,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         async_create_notification(
             self.hass,
             message,
-            title="RoomMind: outdoor temperature unavailable",
+            title="RoomMind: no outdoor temperature",
             notification_id=OUTDOOR_UNAVAILABLE_NOTIFICATION_ID,
         )
         self._outdoor_warning_sent = True
@@ -679,6 +913,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
     async def _evaluate_mold_risk(
         self,
         area_id: str,
+        room: dict,
         current_temp: float | None,
         current_humidity: float | None,
         settings: dict,
@@ -697,6 +932,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             settings,
             celsius_delta_to_ha_fn=lambda d: celsius_delta_to_ha(self.hass, d),  # type: ignore[misc]
             ha_temp_unit_str_fn=lambda: ha_temp_unit_str(self.hass),  # type: ignore[misc]
+            can_heat=get_can_heat_cool(room, acs_can_heat=check_acs_can_heat(self.hass, room))[0],
         )
         return (
             mold.risk_level,
@@ -735,6 +971,48 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             return room
         return {**room, "override_heat": None, "override_cool": None, "override_until": None, "override_type": None}
 
+    def _end_override_when_everyone_left(self, room: dict, settings: dict) -> dict:
+        """End the override once the house has been empty for a while (presence_ends_override).
+
+        Only leaving ends it: the override is armed once someone was home while it
+        ran (``override_home_seen``, persisted, so leaving while HA was off counts),
+        so one set from away survives the empty house and the arrival. Unknown
+        presence counts as home and restarts the wait. Returns the room without the
+        override for this cycle, the store is cleared in the background.
+        """
+        area_id = room.get("area_id", "unknown")
+        if not is_override_active(room) or room.get("ignore_presence", False):
+            self._override_away_since.pop(area_id, None)
+            return room
+        state = presence_state(self.hass, room, settings)
+        if state != PRESENCE_AWAY:
+            self._override_away_since.pop(area_id, None)
+            if state == PRESENCE_HOME and not room.get("override_home_seen", False):
+                self.hass.async_create_task(
+                    self.hass.data[DOMAIN]["store"].async_update_room(area_id, {"override_home_seen": True})
+                )
+                return {**room, "override_home_seen": True}
+            return room
+        if presence_override_mode(settings) != PRESENCE_OVERRIDE_END or not room.get("override_home_seen", False):
+            self._override_away_since.pop(area_id, None)
+            return room
+        now = time.time()
+        away_since = self._override_away_since.setdefault(area_id, now)
+        if now - away_since < PRESENCE_OVERRIDE_END_DELAY_S:
+            return room
+        del self._override_away_since[area_id]
+        _LOGGER.info("Room '%s': everyone left, the temporary temperature ends", area_id)
+        self.hass.async_create_task(self._async_end_override_if_unchanged(area_id, room))
+        return {**room, **_OVERRIDE_CLEARED, "override_home_seen": False}
+
+    async def _async_end_override_if_unchanged(self, area_id: str, held: dict) -> None:
+        """Clear the override that ended, unless one was set or changed since the cycle read the room."""
+        store = self.hass.data[DOMAIN]["store"]
+        current = store.get_room(area_id)
+        if current is None or any(current.get(k) != held.get(k) for k in _OVERRIDE_CLEARED):
+            return
+        await store.async_update_room(area_id, dict(_OVERRIDE_CLEARED))
+
     async def _async_adopt_device_setpoints(self, room: dict, settings: dict) -> dict:
         """Take a setpoint changed on a device over as the room target until the schedule changes next (#259).
 
@@ -757,8 +1035,15 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 self.device_setpoints.forget_readings(eid)
                 continue
             changes = self.device_setpoints.observe(
-                eid, state.state, state.attributes, *self._setpoint_tolerances(state)
+                eid,
+                state.state,
+                state.attributes,
+                *self._setpoint_tolerances(state),
+                narrower_range=device.get("type") == "ac",
             )
+            if state.state == "dry" and self._ac_dry.is_running(eid):
+                # RoomMind's dry runs to its stop point: the remote moves how far it dries, not the room band
+                continue
             offset = get_setpoint_offset(devices, eid) if full_control else 0.0
             for attr, (before, after) in changes.items():
                 side = _setpoint_side(attr, state, device.get("type", ""), climate_mode)
@@ -780,11 +1065,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         override = {
             "override_heat": band[0],
             "override_cool": band[1],
-            "override_until": next_schedule_change(self.hass, room),
+            "override_until": override_until_for_room(self.hass, room),
             "override_type": OVERRIDE_CUSTOM,
         }
         _LOGGER.info(
-            "Room '%s': setpoint changed on %s, holding %s/%s until the schedule changes",
+            "Room '%s': setpoint changed on %s, holding %s/%s for the room's override duration",
             area_id,
             ", ".join(sorted(set(changed_on))),
             band[0],
@@ -813,7 +1098,9 @@ class RoomMindCoordinator(DataUpdateCoordinator):
     async def _async_process_room(self, room: dict, settings: dict, outdoor_forecast: list[dict]) -> dict:
         """Process a single room: read sensor, evaluate schedule, apply control."""
         room = self._without_pending_override_seed(room)
+        room = self._end_override_when_everyone_left(room, settings)
         area_id = room.get("area_id", "unknown")
+        self._model_inputs.pop(area_id, None)
         if not room.get("is_outdoor", False):
             room = await self._async_adopt_device_setpoints(room, settings)
 
@@ -858,16 +1145,25 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 "cover_forced_reason": "",
                 "active_cover_schedule_index": -1,
                 "q_occupancy": 0.0,
+                "q_residual": 0.0,
                 "active_heat_sources": None,
                 "compressor_protection_active": False,
                 "compressor_protection_reason": None,
                 "compressor_protection_until": None,
+                "setback": None,
                 "coil_dry_active": False,
                 "coil_dry_phase": None,
                 "coil_dry_until": None,
                 "coil_dry_entities": [],
                 "schedule_temp_warnings": [],
+                **_NO_AIR_QUALITY,
+                **_NO_HUMIDITY_CONTROL,
             }
+
+        air_quality = self._evaluate_air_quality(area_id, room)
+        humidity_control = self._evaluate_humidity(
+            area_id, room, current_temp, current_humidity, settings.get("climate_control_active", True)
+        )
 
         if has_external_sensor:
             self._observe_head_offsets(room, current_temp_raw)
@@ -879,13 +1175,16 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             mold_surface_temp,
             mold_prevention_active_room,
             mold_prevention_temp_delta,
-        ) = await self._evaluate_mold_risk(area_id, current_temp, current_humidity, settings)
+        ) = await self._evaluate_mold_risk(
+            area_id, room, current_temp, current_humidity, room_mold_settings(room, settings)
+        )
 
         # Load schedule blocks once — used for both target temp resolution and MPC lookahead.
         from .utils.schedule_utils import (
             cap_cool_only_heat,
             find_rejected_block_temps,
             get_active_schedule_entity,
+            make_preheat_lead_resolver,
             make_target_resolver,
             read_schedule_blocks,
         )
@@ -908,18 +1207,34 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         occupancy_vacant = is_room_vacant(self.hass, room, time.time())
         self._update_arrival_preheat(area_id, room, settings, schedule_blocks, current_temp)
         if area_id in self._trip_rooms and settings.get("presence_trip_vacation", True):
-            # Everyone far away: hold the vacation setback instead of the away temperature.
+            # Everyone far away: hold the vacation setback instead of the away temperature,
+            # whichever away action is set.
             trip_heat = settings.get("vacation_temp")
             if trip_heat is not None:
-                room = {**room, "away_heat": float(trip_heat)}
-        targets = self._resolve_target_temps(
+                room = {**room, "away_heat": float(trip_heat), "eco_heat": float(trip_heat)}
+        targets, target_reason = self._resolve_target_temps_and_reason(
             room, settings, schedule_blocks, schedule_entity_id, room_vacant=occupancy_vacant
         )
+        # Rooms that opted in move their schedule target with the electricity price; the
+        # mold boost below still comes on top
+        price_shift = (0.0, 0.0)
+        if not target_reason:
+            targets, price_shift = price_shifted(
+                targets,
+                time.time(),
+                room,
+                settings,
+                self._price_manager.signal,
+                presence_away=False,
+                room_vacant=occupancy_vacant,
+            )
 
         # Apply mold prevention temperature delta (heating target only).
         # Safety: mold prevention overrides "off" to prevent structural damage.
         force_off = targets.heat is None and targets.cool is None
+        mold_boost = 0.0
         if mold_prevention_active_room and mold_prevention_temp_delta > 0:
+            mold_boost = float(mold_prevention_temp_delta) if force_off or targets.heat is not None else 0.0
             if force_off:
                 eco_heat = room.get("eco_heat", room.get("eco_temp", DEFAULT_ECO_HEAT))
                 eco_cool = room.get("eco_cool", DEFAULT_ECO_COOL)
@@ -944,6 +1259,22 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             mold_prevention_delta=mold_prevention_temp_delta,
             room_vacant=occupancy_vacant,
             presence_return_ts=self._arrival_ts.get(area_id),
+            price_signal=self._price_manager.signal,
+        )
+        # The pre-heat deadline only pre-heats for a rise of the schedule, not for the
+        # target moving with the price (feature-details "Electricity Price")
+        schedule_target_resolver = (
+            make_target_resolver(
+                schedule_blocks,
+                room,
+                settings,
+                hass=self.hass,
+                presence_away=presence_away,
+                mold_prevention_delta=mold_prevention_temp_delta,
+                room_vacant=occupancy_vacant,
+            )
+            if self._price_manager.signal is not None and float(room.get("price_shift") or 0.0) > 0
+            else None
         )
 
         # After a reload or restart the previous mode is unknown; seed it from what the
@@ -972,17 +1303,43 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
         # --- Compute residual heat from previous cycle state ---
         system_type = room.get("heating_system_type", "")
+        radiator = system_type == HEATING_SYSTEM_RADIATOR
+        residual_scale = self._model_manager.get_residual_scale(area_id) if radiator else 1.0
+        # Learned afterglow decay time (radiators); None uses the profile's
+        residual_tau_learned = self._model_manager.get_residual_tau(area_id) if radiator else None
         q_residual = self._residual_tracker.get_q_residual(
             area_id,
             system_type,
             self._previous_modes.get(area_id, MODE_IDLE),
+            residual_scale,
+            residual_tau_learned,
+        )
+        # Heating run in progress: the controller weighs the heat it would leave if it stopped now
+        heat_run = (
+            self._residual_tracker.get_run_state(area_id, self._previous_modes.get(area_id, MODE_IDLE))
+            if radiator
+            else None
         )
         q_rebound = self._rebound_tracker.get_charge(area_id)
+        previous_mode = self._previous_modes.get(area_id, MODE_IDLE)
+        planning_temp = None
+        if radiator and current_temp is not None:
+            self._afterglow_reading.observe(area_id, current_temp)
+            if previous_mode != MODE_HEATING:
+                planning_temp = self._afterglow_reading.estimate(area_id, current_temp)
 
         # Read current cover positions for shading factor
         cover_eids: list[str] = room.get("covers", [])
         cover_pos_result = self._cover_orchestrator.read_positions(area_id, room)
         shading_factor = cover_pos_result.shading_factor
+        # Sun sensor (#303): None runs the room on the weather model, as without one
+        room_solar = self._solar_sensors.update(
+            area_id, room.get("solar_sensor", ""), self._current_q_solar, shading_factor, time.time()
+        )
+        if room_solar is None:
+            self._room_solar.pop(area_id, None)
+        else:
+            self._room_solar[area_id] = room_solar
 
         # Read occupancy sensors for thermal model (OR logic: any sensor "on" → occupied)
         q_occupancy = 0.0
@@ -1006,19 +1363,35 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             idle_since=self._idle_since.get(area_id),
             has_external_sensor=has_external_sensor,
             target_resolver=target_resolver,
-            q_solar=self._current_q_solar,
+            schedule_target_resolver=schedule_target_resolver,
+            preheat_lead=make_preheat_lead_resolver(schedule_blocks, room),
+            q_solar=self._current_q_solar if room_solar is None else room_solar.q_now,
+            room_solar=room_solar,
             latitude=self.hass.config.latitude,
             longitude=self.hass.config.longitude,
             cloud_series=WeatherManager.extract_cloud_series(outdoor_forecast),
             q_residual=q_residual,
             heating_system_type=system_type,
+            residual_scale=residual_scale,
+            residual_tau=residual_tau_learned,
+            heat_run=heat_run,
             shading_factor=shading_factor,
             q_occupancy=q_occupancy,
             q_rebound=q_rebound,
             previous_heat_sources=self._heat_source_states.get(area_id, "none"),
             head_offsets=self._head_offsets,
+            price_level=self._price_level_for(room),
+            planning_temp=planning_temp,
+            device_setpoints=self.device_setpoints,
         )
         mode, power_fraction = await controller.async_evaluate(current_temp, targets)
+        if radiator:
+            if mode == MODE_HEATING:
+                self._afterglow_reading.clear(area_id)
+            elif previous_mode == MODE_HEATING and controller.last_plan is not None and current_temp is not None:
+                self._afterglow_reading.note_stop(
+                    area_id, current_temp, controller.last_plan.temperatures, controller.last_plan.dt_minutes
+                )
 
         # Compute effective single target_temp for display/history (mode + climate_mode aware)
         climate_mode = room.get("climate_mode", "auto")
@@ -1096,14 +1469,19 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
         # Read device temperature limits for dynamic boost targets
         trv_max_temps: list[float] = []
+        # The highest proportional heating setpoint each device actually gets (#396), for the display (#507)
+        trv_caps: list[float] = []
         for eid in get_trv_eids(room.get("devices", [])):
             st = self.hass.states.get(eid)
             if st and st.attributes.get("max_temp") is not None:
                 trv_max_temps.append(ha_temp_to_celsius(self.hass, st.attributes["max_temp"]))
+            if (cap := boost_cap_ha(self.hass, st)) is not None:
+                trv_caps.append(ha_temp_to_celsius(self.hass, cap))
         device_max_temp = min(trv_max_temps) if trv_max_temps else None
 
         ac_min_temps: list[float] = []
         ac_max_temps: list[float] = []
+        ac_caps: list[float] = []
         for eid in get_ac_eids(room.get("devices", [])):
             st = self.hass.states.get(eid)
             if st:
@@ -1111,6 +1489,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     ac_min_temps.append(ha_temp_to_celsius(self.hass, st.attributes["min_temp"]))
                 if st.attributes.get("max_temp") is not None:
                     ac_max_temps.append(ha_temp_to_celsius(self.hass, st.attributes["max_temp"]))
+            if (cap := boost_cap_ha(self.hass, st)) is not None:
+                ac_caps.append(ha_temp_to_celsius(self.hass, cap))
         device_min_temp = max(ac_min_temps) if ac_min_temps else None
         ac_device_max_temp = min(ac_max_temps) if ac_max_temps else None
 
@@ -1137,6 +1517,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 outdoor_temp=self.outdoor_temp_effective,
                 previous_active_sources=self._heat_source_states.get(area_id, "none"),
                 hass=self.hass,
+                price_level=self._price_level_for(room),
             )
             if heat_source_plan is not None:
                 self._heat_source_states[area_id] = heat_source_plan.active_sources
@@ -1172,7 +1553,31 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             sitting_out = set(get_ac_eids(room.get("devices", [])))
             plan_parked_eids |= sitting_out
 
+        # A Managed room in auto with both sides open has no demand of its own: in a
+        # uniform-mode group its units follow the group's mode instead of heat_cool (#533)
+        managed_follows_group = (
+            not has_external_sensor
+            and room.get("climate_mode", "auto") == "auto"
+            and all(controller.can_heat_cool())
+            and any(self._compressor_manager.is_uniform(eid) for eid in all_device_eids)
+        )
+        compressor_group_modes: dict[str, str] = {}
+        if climate_active and managed_follows_group:
+            for eid in all_device_eids:
+                if (managed_mode := self._compressor_manager.managed_mode(eid)) is not None:
+                    compressor_group_modes[eid] = managed_mode
+        compressor_conflicting_modes: dict[str, frozenset[str]] = {}
+        if climate_active:
+            for eid in all_device_eids:
+                conflicting = self._compressor_manager.conflicting_modes(eid)
+                if conflicting:
+                    compressor_conflicting_modes[eid] = conflicting
+
+        # The mode a room wanted before its uniform-mode group held it back; it still counts for the group (#533)
+        group_wanted_mode: str | None = None
+        uniform_held = False
         if all_device_eids and climate_active and not window_open and not force_off:
+            group_action = {MODE_HEATING: "heat", MODE_COOLING: "cool"}.get(mode)
             for eid in all_device_eids:
                 if self._compressor_manager.get_group_for_entity(eid) is None:
                     continue
@@ -1182,13 +1587,18 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 elif mode != MODE_IDLE:
                     if not self._compressor_manager.check_can_activate(eid):
                         compressor_forced_off.add(eid)
-                    else:
-                        enforced = self._compressor_manager.get_enforced_action(eid)
-                        if enforced is not None and enforced != "idle":
-                            if (mode == MODE_HEATING and enforced == "cool") or (
-                                mode == MODE_COOLING and enforced == "heat"
-                            ):
-                                compressor_forced_off.add(eid)
+                    elif (
+                        group_action is not None
+                        and not managed_follows_group
+                        and eid not in plan_parked_eids
+                        and self._held_by_uniform_group(eid, group_action, set(all_device_eids))
+                    ):
+                        compressor_forced_off.add(eid)
+                        group_wanted_mode = mode
+                        uniform_held = True
+                        # A unit still in its min run in the old mode finishes it there, not reversed
+                        if self._compressor_manager.check_must_stay_active(eid):
+                            compressor_forced_on.add(eid)
                     # The room still heats, but the heat-source plan parks this
                     # device: for the compressor that is a stop like any other.
                     if eid in plan_parked_eids and self._compressor_manager.check_must_stay_active(eid):
@@ -1223,17 +1633,87 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 mode = MODE_IDLE
                 power_fraction = 0.0
                 compressor_forced_off.clear()
+            else:
+                group_wanted_mode = None
+            if uniform_held and (group_wanted_mode is not None or protection_left <= 0):
+                # Held by the group's mode, not by a compressor timer
+                compressor_protection_reason = "uniform_mode"
+                compressor_protection_until = None
+
+        # Valves open while the group's boiler waits for more rooms or its start delay: no heat
+        # comes, so the residual heat and the model see the room idle (a stop of the boiler ends the run)
+        supply_withheld = (
+            climate_active
+            and has_external_sensor
+            and mode in (MODE_HEATING, MODE_COOLING)
+            and self._compressor_manager.supply_withheld(
+                self._delivering_eids(room, mode, heat_source_plan), "heat" if mode == MODE_HEATING else "cool"
+            )
+        )
+        delivered_mode = MODE_IDLE if supply_withheld else mode
 
         # --- Residual heat transition tracking ---
         # After compressor constraints may have changed mode to IDLE.
+        # The learner runs first: the tracker forgets the stop once heating restarts.
+        sample = self._residual_learner.step(
+            area_id,
+            model=self._model_manager.get_model(area_id),
+            system_type=system_type if radiator else "",
+            mode=delivered_mode,
+            current_temp=current_temp_raw,
+            T_outdoor=self.outdoor_temp_effective,
+            dt_minutes=UPDATE_INTERVAL / 60.0,
+            minutes_since_stop=self._residual_tracker.minutes_since_stop(area_id),
+            run_minutes=self._residual_tracker.last_run_minutes(area_id),
+            run_power=self._residual_tracker.last_run_power(area_id),
+            q_solar=self._current_q_solar * shading_factor if room_solar is None else room_solar.q_effective,
+            q_occupancy=q_occupancy,
+            # Only an undisturbed afterglow of RoomMind's own run, measured by the room sensor
+            disturbed=(
+                window_open
+                or raw_open
+                or not climate_active
+                or not has_external_sensor
+                or room.get("is_outdoor", False)
+                or area_id in settings.get("learning_disabled_rooms", [])
+                or check_acs_can_heat(self.hass, room)
+                # A min-run hold keeps a device running while the room reads idle
+                or bool(compressor_forced_on)
+            ),
+            tau_minutes=residual_tau_learned,
+        )
+        if sample is not None:
+            # The scale sample is measured against the current decay time; a new decay time
+            # then rescales it so the learned total heat stays (update_residual_tau)
+            self._model_manager.update_residual_scale(area_id, sample)
+            tau_sample = self._residual_learner.take_tau_sample(area_id)
+            if tau_sample is not None:
+                self._model_manager.update_residual_tau(area_id, tau_sample, residual_tau(system_type))
+            _LOGGER.debug(
+                "Room '%s': residual heat sample %.2f (decay %s min), learned scale %.2f, decay %.1f min",
+                area_id,
+                sample,
+                tau_sample,
+                self._model_manager.get_residual_scale(area_id),
+                residual_tau(system_type, self._model_manager.get_residual_tau(area_id)),
+            )
         if climate_active and system_type:
+            # A radiator's stored heat follows how long it ran, not the commanded pf: a TRV
+            # with a boosted setpoint opens fully from a low pf on, and many never report
+            # hvac_action. Its runs count at full power; the learned scale covers the rest.
+            residual_pf = 0.0 if supply_withheld else 1.0 if radiator and mode == MODE_HEATING else power_fraction
             self._residual_tracker.update(
                 area_id,
-                mode,
-                power_fraction,
-                self._previous_modes.get(area_id, MODE_IDLE),
+                delivered_mode,
+                residual_pf,
+                MODE_IDLE if area_id in self._supply_withheld_rooms else self._previous_modes.get(area_id, MODE_IDLE),
                 q_residual=q_residual,
             )
+
+        if supply_withheld:
+            self._supply_withheld_rooms.add(area_id)
+        else:
+            self._supply_withheld_rooms.discard(area_id)
 
         # AC evaporator drying: bounded fan run after cooling.  Runs even under
         # window pause and force_off — the coordinator already bypasses the
@@ -1253,7 +1733,32 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             exclude_eids=cycling_eids,
             force_off=force_off,
             can_activate=self._compressor_manager.check_can_activate,
+            group_conflicts=compressor_conflicting_modes,
+            drying_eids=self._ac_dry.running_eids(area_id),
         )
+        ac_dry = await self._async_process_ac_dry(
+            area_id,
+            room,
+            settings,
+            controller,
+            targets,
+            mode=mode,
+            too_humid=humidity_control["humidity_high"],
+            has_external_sensor=has_external_sensor,
+            climate_active=climate_active,
+            waiting_for_data=waiting_for_data,
+            window_open=window_open,
+            force_off=force_off,
+            current_temp=current_temp,
+            compressor_forced_on=compressor_forced_on,
+            blocked_eids=cycling_eids | coil_dry.controlled_eids,
+        )
+        humidity_control["ac_dry_active"] = ac_dry.active
+        if compressor_protection_reason == "min_run" and compressor_forced_on <= ac_dry.drying_eids:
+            # The group's min run only keeps a unit drying: the room shows dry, not compressor protection
+            compressor_protection_reason = None
+            compressor_protection_until = None
+        humidity_control["ac_dry_entities"] = sorted(ac_dry.drying_eids)
 
         switch_off = area_id in self._rooms_to_switch_off and self._take_room_switch_off(area_id, climate_active)
         if switch_off:
@@ -1287,13 +1792,15 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     targets,
                     power_fraction=power_fraction,
                     current_temp=current_temp,
-                    exclude_eids=cycling_eids | coil_dry.controlled_eids,
+                    exclude_eids=cycling_eids | coil_dry.controlled_eids | ac_dry.excluded_eids,
                     heating_boost_target=device_max_temp,
                     ac_heating_boost_target=ac_device_max_temp,
                     cooling_boost_target=device_min_temp,
                     heat_source_plan=heat_source_plan,
                     compressor_forced_on=compressor_forced_on or None,
                     compressor_forced_off=compressor_forced_off or None,
+                    compressor_conflicting_modes=compressor_conflicting_modes or None,
+                    compressor_group_modes=compressor_group_modes or None,
                     force_off=force_off,
                 )
             except Exception:  # noqa: BLE001
@@ -1308,24 +1815,29 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     continue
                 if eid in cycling_eids:
                     continue
-                if eid in compressor_forced_off:
+                if eid in compressor_forced_off and eid not in compressor_forced_on:
                     self._compressor_manager.update_member(eid, False)
                 elif eid in compressor_forced_on:
                     # Verify device is actually running before tracking as active.
                     # If user manually turned it off, respect that.
                     dev_state = self.hass.states.get(eid)
                     actually_on = (
-                        dev_state is not None
-                        and dev_state.state
-                        not in (
-                            "off",
-                            "unavailable",
-                            "unknown",
+                        (
+                            dev_state is not None
+                            and dev_state.state
+                            not in (
+                                "off",
+                                "unavailable",
+                                "unknown",
+                            )
                         )
-                    ) or self._compressor_manager.recently_started(eid, COMPRESSOR_STATE_SETTLE_SECONDS)
+                        or self._compressor_manager.recently_started(eid, COMPRESSOR_STATE_SETTLE_SECONDS)
+                        # A TRV kept off while RoomMind holds its valve open heats all the same (#537)
+                        or bool(held_off_opening(eid))
+                    )
                     self._compressor_manager.update_member(eid, actually_on)
-                elif eid in coil_dry.compressor_active_eids:
-                    # coil_dry_mode="dry" really runs the compressor
+                elif eid in coil_dry.compressor_active_eids or eid in ac_dry.drying_eids:
+                    # coil_dry_mode="dry" and dry for humidity really run the compressor
                     self._compressor_manager.update_member(eid, True)
                 elif eid in plan_parked_eids:
                     # A listed device is stopped by the plan; one the plan leaves out
@@ -1347,10 +1859,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             mode=mode,
             current_temp=current_temp,
             outdoor_temp=self.outdoor_temp_effective,
-            q_solar=self._current_q_solar,
+            q_solar=self._current_q_solar if room_solar is None else room_solar.q_now,
             predicted_peak_temp=controller.predicted_peak_temp,
             has_override=has_override,
             window_open=raw_open,
+            room_solar=room_solar,
         )
 
         # Track valve actuation during normal heating (skip excluded entities)
@@ -1362,10 +1875,13 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         mpc_active = False
         if has_external_sensor:
             try:
+                _acs_heat = check_acs_can_heat(self.hass, room)
                 _ch, _cc = get_can_heat_cool(
                     room,
                     self.outdoor_temp_effective,
-                    acs_can_heat=check_acs_can_heat(self.hass, room),
+                    settings.get("outdoor_cooling_min", DEFAULT_OUTDOOR_COOLING_MIN),
+                    settings.get("outdoor_heating_max", DEFAULT_OUTDOOR_HEATING_MAX),
+                    acs_can_heat=_acs_heat,
                     override_active=is_override_active(room),
                 )
                 _T_out = (
@@ -1381,6 +1897,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     current_temp or 20.0,
                     _T_out,
                     settings=settings,
+                    room_sides=get_can_heat_cool(room, acs_can_heat=_acs_heat),
                 )
             except Exception:  # noqa: BLE001
                 mpc_active = False
@@ -1396,16 +1913,19 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             raw_open=raw_open,
             q_residual=q_residual,
             shading_factor=shading_factor,
+            room_solar=room_solar,
             q_occupancy=q_occupancy,
             q_rebound=q_rebound,
             has_external_sensor=has_external_sensor,
             heat_source_plan=heat_source_plan,
             climate_active=climate_active,
             coil_dry_skip_training=coil_dry.skip_ekf_training,
+            supply_withheld=supply_withheld,
+            ac_drying=ac_dry.active or (ac_dry.settling and mode == MODE_IDLE),
             compressor_held=compressor_forced_on,
         )
 
-        return self._build_room_state_dict(
+        room_state = self._build_room_state_dict(
             area_id=area_id,
             room=room,
             settings=settings,
@@ -1414,6 +1934,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             current_humidity=current_humidity,
             target_temp=target_temp,
             direct_target=controller.direct_target(mode, target_temp) if target_temp is not None else None,
+            preheat=controller.preheat if controller.preheat and controller.preheat["mode"] == mode else None,
+            setback=controller.setback_display(),
             targets=targets,
             schedule_temp_warnings=schedule_temp_warnings,
             display_mode=display_mode,
@@ -1421,6 +1943,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             heat_source_plan=heat_source_plan,
             device_max_temp=device_max_temp,
             ac_device_max_temp=ac_device_max_temp,
+            boost_caps=(min(trv_caps) if trv_caps else None, min(ac_caps) if ac_caps else None),
             device_min_temp=device_min_temp,
             has_external_sensor=has_external_sensor,
             window_open=window_open,
@@ -1434,8 +1957,24 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             mold_surface_temp=mold_surface_temp,
             mold_prevention_active_room=mold_prevention_active_room,
             mold_prevention_temp_delta=mold_prevention_temp_delta,
+            target_reason=target_reason,
+            mold_boost=mold_boost,
+            price_shift=price_shift,
             shading_factor=shading_factor,
             q_occupancy=q_occupancy,
+            # Radiators only. Heating: what stopping now would leave behind; otherwise the
+            # afterglow released now
+            q_residual=(
+                0.0
+                if not radiator
+                else compute_residual_heat(
+                    0.0, system_type, heat_run[1], heat_run[0], residual_scale, residual_tau_learned
+                )
+                if mode == MODE_HEATING and heat_run is not None
+                else 0.0
+                if mode == MODE_HEATING
+                else q_residual
+            ),
             cover_eids=cover_eids,
             cover_result=cover_result,
             mpc_active=mpc_active,
@@ -1443,6 +1982,63 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             compressor_protection_until=compressor_protection_until,
             coil_dry=coil_dry,
         )
+        # Sun sensor (#303), only in rooms with one: what the room gets behind its covers, and the status
+        solar_status = self._solar_sensors.status(area_id)
+        if solar_status is not None:
+            room_state["solar_sensor"] = solar_status
+        if room_solar is not None:
+            room_state["solar_input"] = room_solar.q_effective
+        if group_wanted_mode is not None:
+            room_state["group_wanted_mode"] = group_wanted_mode
+        if compressor_protection_reason == "uniform_mode":
+            # The way the outdoor unit runs; the room's own way still pending reads as switching
+            wanted = {MODE_HEATING: "heat", MODE_COOLING: "cool"}.get(group_wanted_mode or "")
+            running = next(
+                (m for e in all_device_eids if (m := self._compressor_manager.group_mode(e, resting=False))), None
+            )
+            room_state["uniform_group_mode"] = None if running == wanted else running
+        if managed_follows_group:
+            room_state["managed_follows_group"] = True
+        room_state.update(air_quality)
+        room_state.update(humidity_control)
+        if waiting_for_data:
+            room_state["waiting_for_data"] = True
+        return room_state
+
+    def room_solar(self, area_id: str) -> RoomSolar | None:
+        """The room's sun sensor input of the last cycle (analytics forecast), None on the weather model."""
+        return self._room_solar.get(area_id)
+
+    def _note_model_inputs(
+        self,
+        area_id: str,
+        ekf_mode: str | None,
+        ekf_pf: float,
+        shading_factor: float | None,
+        q_residual: float,
+        q_occupancy: float,
+        room_solar: RoomSolar | None = None,
+    ) -> None:
+        """Keep the inputs the EKF learned from this cycle for the history (analytics backtest).
+
+        The history's heating_power is the commanded share; the model learns from the delivered
+        one (and from the sun behind the covers), so a backtest needs these to judge the model.
+        """
+        if ekf_mode not in (MODE_HEATING, MODE_COOLING, MODE_IDLE):
+            self._model_inputs.pop(area_id, None)
+            return
+        sign = 1.0 if ekf_mode == MODE_HEATING else -1.0 if ekf_mode == MODE_COOLING else 0.0
+        self._model_inputs[area_id] = {
+            "model_power": round(sign * ekf_pf, 3),
+            "model_solar": round(
+                self._current_q_solar * (shading_factor if shading_factor is not None else 0.0)
+                if room_solar is None
+                else room_solar.q_effective,
+                3,
+            ),
+            "model_residual": round(q_residual, 3),
+            "model_occupancy": q_occupancy,
+        }
 
     async def _observe_and_train(
         self,
@@ -1460,9 +2056,12 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         q_occupancy: float,
         has_external_sensor: bool,
         heat_source_plan: Any | None,
+        room_solar: RoomSolar | None = None,
         q_rebound: float | None = None,
         climate_active: bool,
         coil_dry_skip_training: bool = False,
+        supply_withheld: bool = False,
+        ac_drying: bool = False,
         compressor_held: set[str] | None = None,
     ) -> tuple[str, float]:
         """Observe device state, train EKF, compute display mode.
@@ -1554,6 +2153,12 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 ekf_pf = 0.0
                 q_residual_training = 0.0
 
+        # Its group's boiler waits for more rooms or its start delay: no heat comes, the
+        # radiator's afterglow stays in q_residual (the tracker saw the stop)
+        if supply_withheld and ekf_mode in (MODE_HEATING, MODE_COOLING):
+            ekf_mode = MODE_IDLE
+            ekf_pf = 0.0
+
         # Delivered power as the training label (not the commanded one): a TRV's own
         # P band or an AC's control loop runs at (nearly) full output from pf ~0.1 on,
         # so commanded-pf labels inflated beta_h 3-30x in the simulation.
@@ -1592,6 +2197,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         if (
             learning_active
             and not coil_dry_skip_training
+            and not ac_drying
             and hold_running is None
             and current_temp_raw is not None
             and self.outdoor_temp_effective is not None
@@ -1606,18 +2212,27 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 window_open=window_open,
                 raw_open=raw_open,
                 q_residual=q_residual_training,
-                shading_factor=shading_factor if shading_factor is not None else 0.0,
-                q_solar=self._current_q_solar,
+                # A sun sensor's input already sits behind the covers where it should
+                shading_factor=(shading_factor if shading_factor is not None else 0.0) if room_solar is None else 1.0,
+                q_solar=self._current_q_solar if room_solar is None else room_solar.q_effective,
                 can_heat=can_heat,
                 can_cool=can_cool,
                 dt_minutes=UPDATE_INTERVAL / 60.0,
                 q_occupancy=q_occupancy,
                 q_rebound=q_rebound,
             )
+            self._note_model_inputs(
+                area_id, ekf_mode, ekf_pf, shading_factor, q_residual_training, q_occupancy, room_solar
+            )
         else:
+            self._model_inputs.pop(area_id, None)
             # A held unit or a coil dry run keeps the old resume (learn the change across the
             # pause): in the sim it offsets the air relaxing after a heating run, a resync
             # gave beta_s 3.2 -> 5.0 in compressor-hold-mixed-room.
+            # Dry for humidity (#440) runs for hours: learning its whole change as one step dragged
+            # alpha up 5x (sim ac-dry-humid-summer), so the model resyncs after it. Idle steps of
+            # the first 30 min after it are left out too: the air warming back to the walls went
+            # into beta_s (3.1 vs 1.2) and, as rebound charge, into beta_c (ratio 4.7, sim ac-dry-cooling-day)
             device_pause = hold_running is not None or coil_dry_skip_training
             observed = learning_active and current_temp_raw is not None and self.outdoor_temp_effective is not None
             self._ekf_training.clear(area_id, resync=not (device_pause and observed))
@@ -1688,6 +2303,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         current_humidity: float | None,
         target_temp: float | None,
         direct_target: float | None = None,
+        preheat: dict[str, Any] | None = None,
+        setback: dict[str, Any] | None = None,
         targets: TargetTemps,
         schedule_temp_warnings: list[dict[str, Any]],
         display_mode: str,
@@ -1697,6 +2314,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         ac_device_max_temp: float | None,
         device_min_temp: float | None,
         has_external_sensor: bool,
+        boost_caps: tuple[float | None, float | None] = (None, None),
         window_open: bool,
         presence_away: bool,
         occupancy_vacant: bool,
@@ -1709,8 +2327,12 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         mold_prevention_active_room: bool,
         mold_prevention_temp_delta: float,
         shading_factor: float | None,
+        target_reason: str = "",
+        mold_boost: float = 0.0,
+        price_shift: tuple[float, float] = (0.0, 0.0),
         q_occupancy: float,
         cover_eids: list[str],
+        q_residual: float = 0.0,
         cover_result: CoverResult,
         mpc_active: bool,
         compressor_protection_reason: str | None = None,
@@ -1777,6 +2399,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 direct_offsets=_direct_offsets,
                 direct_target=direct_target,
                 head_offsets=_ac_heat_shifts,
+                boost_caps=boost_caps,
             )
             if heat_source_plan is not None
             else self._compute_device_setpoint(
@@ -1786,6 +2409,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 target_temp,
                 has_external_sensor,
                 device_max_temp=device_max_temp,
+                ac_device_max_temp=ac_device_max_temp,
                 device_min_temp=device_min_temp,
                 has_thermostats=bool(get_trv_eids(_room_devices)),
                 has_acs=bool(get_ac_eids(_room_devices)),
@@ -1793,6 +2417,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 direct_offset=_display_offset,
                 direct_target=direct_target,
                 head_offset=_head_shift,
+                boost_caps=boost_caps,
             ),
             "window_open": window_open,
             **build_override_live(
@@ -1802,6 +2427,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             "active_schedule_index": self._get_active_schedule_index(room),
             "confidence": self._model_manager.get_confidence(area_id),
             "mpc_active": mpc_active,
+            "preheat": preheat,
+            "setback": setback,
             "presence_away": presence_away,
             "predicted_arrival": self._arrival_ts.get(area_id),
             "arrival_source": self._arrival_source.get(area_id),
@@ -1814,8 +2441,14 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             "mold_surface_temp": (round(mold_surface_temp, 1) if mold_surface_temp is not None else None),
             "mold_prevention_active": mold_prevention_active_room,
             "mold_prevention_delta": mold_prevention_temp_delta,
+            "target_reason": target_reason,
+            "mold_boost": mold_boost,
+            "price_shift_heat": price_shift[0],
+            "price_shift_cool": price_shift[1],
+            "price_level": self._price_manager.signal.current_level if self._price_manager.signal else None,
             "shading_factor": shading_factor,
             "q_occupancy": q_occupancy,
+            "q_residual": q_residual,
             "n_observations": self._model_manager.get_n_observations(area_id),
             "blind_position": (self._cover_orchestrator.get_current_position(area_id) if cover_eids else None),
             "cover_auto_paused": (self._cover_orchestrator.is_user_override_active(area_id) if cover_eids else False),
@@ -1844,11 +2477,13 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         direct_offsets: dict[str, float] | None = None,
         direct_target: float | None = None,
         head_offsets: dict[str, float] | None = None,
+        boost_caps: tuple[float | None, float | None] = (None, None),
     ) -> float | None:
         """Compute device setpoint from the orchestrated heat source plan.
 
         ``head_offsets`` are the learned heating offsets of proportional ACs; an AC's value
-        is shown in its own frame, as async_apply() sends it.
+        is shown in its own frame, as async_apply() sends it. ``boost_caps`` (TRV, AC) are
+        the highest heating setpoints the devices get (``boost_cap_ha``, °C).
         """
         if current_temp is None or target_temp is None:
             return None
@@ -1860,17 +2495,24 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         cmd = active_cmds[0]
         if direct_eids and cmd.entity_id in direct_eids:
             base = direct_target if direct_target is not None else target_temp
-            return base + (direct_offsets or {}).get(cmd.entity_id, 0.0)
+            sp = base + (direct_offsets or {}).get(cmd.entity_id, 0.0)
+            if cmd.device_type == "thermostat":
+                return _within_device_range(sp, None, device_max_temp, boost_caps[0])
+            return _within_device_range(sp, None, ac_device_max_temp, boost_caps[1])
         if cmd.device_type == "thermostat":
             boost = device_max_temp if device_max_temp is not None else HEATING_BOOST_TARGET
+            cap = boost_caps[0]
         else:
             boost = ac_device_max_temp if ac_device_max_temp is not None else AC_HEATING_BOOST_TARGET
+            cap = boost_caps[1]
         sp = round(current_temp + cmd.power_fraction * (boost - current_temp), 1)
         sp = max(target_temp, sp)
         sp = min(boost, sp)
+        shift = 0.0
         if cmd.device_type == "ac" and head_offsets:
-            sp = min(boost, round(sp + head_offsets.get(cmd.entity_id, 0.0), 1))
-        return sp
+            shift = head_offsets.get(cmd.entity_id, 0.0)
+            sp = min(boost, round(sp + shift, 1))
+        return _within_boost_cap(sp, cap, target_temp + shift, boost)
 
     @staticmethod
     def _compute_device_setpoint(
@@ -1882,33 +2524,44 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         device_max_temp: float | None = None,
         device_min_temp: float | None = None,
         has_thermostats: bool = True,
+        ac_device_max_temp: float | None = None,
         has_acs: bool = False,
         all_direct: bool = False,
         direct_offset: float = 0.0,
         direct_target: float | None = None,
         head_offset: float = 0.0,
+        boost_caps: tuple[float | None, float | None] = (None, None),
     ) -> float | None:
         """Compute the device setpoint for UI display (Full Control only).
 
         ``head_offset`` is the learned AC sensor offset; it moves an AC-only room's value
-        into the device's frame, as async_apply() sends it.
+        into the device's frame, as async_apply() sends it. ``boost_caps`` (TRV, AC) are the
+        highest heating setpoints the devices get (``boost_cap_ha``, °C).
         """
         if not has_external_sensor or current_temp is None or target_temp is None:
             return None
         if all_direct:
-            return (direct_target if direct_target is not None else target_temp) + direct_offset
+            sp = (direct_target if direct_target is not None else target_temp) + direct_offset
+            # As _call() clamps it: TRV range while a TRV room heats, else the AC range
+            if has_thermostats and mode != MODE_COOLING:
+                return _within_device_range(sp, None, device_max_temp, boost_caps[0])
+            return _within_device_range(sp, device_min_temp, ac_device_max_temp, boost_caps[1])
 
         if mode == MODE_HEATING:
-            default_boost = HEATING_BOOST_TARGET if has_thermostats else AC_HEATING_BOOST_TARGET
-            boost = device_max_temp if device_max_temp is not None else default_boost
+            # A room with TRVs shows the TRV setpoint, else the AC heating one (as async_apply sends it, #507)
+            if has_thermostats:
+                boost = device_max_temp if device_max_temp is not None else HEATING_BOOST_TARGET
+            else:
+                boost = ac_device_max_temp if ac_device_max_temp is not None else AC_HEATING_BOOST_TARGET
             if not has_thermostats and not has_acs:
                 return None
             sp = round(current_temp + power_fraction * (boost - current_temp), 1)
             sp = max(target_temp, sp)
             sp = min(boost, sp)
-            if not has_thermostats:
-                sp = min(boost, round(sp + head_offset, 1))
-            return sp
+            if has_thermostats:
+                return _within_boost_cap(sp, boost_caps[0], target_temp, boost)
+            sp = min(boost, round(sp + head_offset, 1))
+            return _within_boost_cap(sp, boost_caps[1], target_temp + head_offset, boost)
 
         if mode == MODE_COOLING and has_acs:
             boost = device_min_temp if device_min_temp is not None else AC_COOLING_BOOST_TARGET
@@ -2029,12 +2682,15 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         labels: list[float] = []
         for eid, pf in driven.items():
             state = self.hass.states.get(eid)
-            if state is None or state.state in ("unavailable", "unknown", "off"):
+            if state is None or state.state in ("unavailable", "unknown"):
+                continue
+            held = held_opening(eid) if eid in valve_eids and mode == MODE_HEATING else None
+            if state.state == "off" and (held is None or held_off_opening(eid) is None):
                 continue
             action = state.attributes.get("hvac_action")
             if eid in valve_eids and mode == MODE_HEATING:
-                # The valve sits at the opening RoomMind holds; its hvac_action says only that it is open
-                held = held_opening(eid)
+                # The valve sits at the opening RoomMind holds; its hvac_action says only that it is
+                # open, and a TRV that is kept off while its valve is held (#537) says nothing at all
                 labels.append(held if held is not None else pf)
             elif action in running_actions:
                 labels.append(1.0)
@@ -2282,6 +2938,40 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             MAX_TARGET_TEMP,
         )
 
+    @property
+    def price_signal(self) -> PriceSignal | None:
+        """The electricity price signal of the current cycle, None without a price source."""
+        return self._price_manager.signal
+
+    def price_status(self) -> dict | None:
+        return self._price_manager.status()
+
+    def _price_level_for(self, room: dict) -> str | None:
+        """Price level the heat source orchestration may follow (opt-in per room)."""
+        signal = self._price_manager.signal
+        if signal is None or not room.get("heat_source_price_aware", False):
+            return None
+        return signal.current_level
+
+    async def _async_load_price_history(self) -> list[tuple[float, float]]:
+        """Prices recorded with the history, so ranking without a forecast survives a restart."""
+        if self._history_store is None:
+            return []
+        store = self.hass.data.get(DOMAIN, {}).get("store")
+        area_ids = list(store.get_rooms()) if store else []
+        for area_id in area_ids:
+            rows = await self.hass.async_add_executor_job(self._history_store.read_detail, area_id)
+            rows += await self.hass.async_add_executor_job(self._history_store.read_history, area_id)
+            prices = []
+            for row in rows:
+                try:
+                    prices.append((float(row["timestamp"]), float(row["price"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if prices:
+                return prices
+        return []
+
     def _resolve_target_temps(
         self,
         room: dict,
@@ -2290,7 +2980,23 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         schedule_entity_id: str | None = None,
         room_vacant: bool = False,
     ) -> TargetTemps:
-        """Resolve dual heat/cool target temperatures.
+        """Resolve dual heat/cool target temperatures (see _resolve_target_temps_and_reason)."""
+        return self._resolve_target_temps_and_reason(room, settings, schedule_blocks, schedule_entity_id, room_vacant)[
+            0
+        ]
+
+    def _resolve_target_temps_and_reason(
+        self,
+        room: dict,
+        settings: dict,
+        schedule_blocks: dict | None = None,
+        schedule_entity_id: str | None = None,
+        room_vacant: bool = False,
+    ) -> tuple[TargetTemps, str]:
+        """Resolve dual heat/cool target temperatures and what set them.
+
+        The reason is one of the TARGET_REASON_* values, empty for the schedule (or
+        comfort/eco without one); the analytics chart marks the target line with it.
 
         Priority: override > vacation > presence away > schedule block temp > comfort/eco.
         Returns TargetTemps(heat, cool). None values mean "force off".
@@ -2308,8 +3014,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         if override_heat is not None or override_cool is not None:
             if override_until is None or time.time() < override_until:
                 presence_away_now = not room.get("ignore_presence", False) and self._is_presence_away(room, settings)
-                if not (presence_away_now and bool(settings.get("presence_clears_override", False))):
-                    return TargetTemps(heat=override_heat, cool=override_cool)
+                if not (presence_away_now and presence_override_mode(settings) == PRESENCE_OVERRIDE_PAUSE):
+                    return TargetTemps(heat=override_heat, cool=override_cool), TARGET_REASON_OVERRIDE
             else:
                 # Timed override has expired — auto-clear
                 area_id = room.get("area_id", "unknown")
@@ -2334,7 +3040,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 if vacation_temp is not None:
                     t = float(vacation_temp)
                     eco_cool = room.get("eco_cool", DEFAULT_ECO_COOL)
-                    return TargetTemps(heat=t, cool=max(t, eco_cool))
+                    return TargetTemps(heat=t, cool=max(t, eco_cool)), TARGET_REASON_VACATION
             else:
                 self.hass.async_create_task(
                     self.hass.data[DOMAIN]["store"].async_save_settings(
@@ -2346,25 +3052,51 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
         # 2.5 Presence-based away temperature (eco unless the room has its own) or off
         if not room.get("ignore_presence", False) and self._is_presence_away(room, settings):
-            if settings.get("presence_away_action", "eco") == "off":
-                return TargetTemps(heat=None, cool=None)
-            away_heat = room.get("away_heat")
-            return TargetTemps(
-                heat=away_heat
-                if away_heat is not None
-                else room.get("eco_heat", room.get("eco_temp", DEFAULT_ECO_HEAT)),
-                cool=room.get("eco_cool", DEFAULT_ECO_COOL),
-            )
+            away_action = settings.get("presence_away_action", "eco")
+            if away_action == "off":
+                return TargetTemps(heat=None, cool=None), TARGET_REASON_AWAY
+            eco_heat = room.get("eco_heat", room.get("eco_temp", DEFAULT_ECO_HEAT))
+            eco_cool = room.get("eco_cool", DEFAULT_ECO_COOL)
+            if away_action == "away":
+                targets = away_target_temps(
+                    room.get("away_heat"),
+                    room.get("away_cool"),
+                    eco_heat,
+                    eco_cool,
+                    lambda: self._schedule_targets_at_home(
+                        room, settings, schedule_blocks, schedule_entity_id, room_vacant
+                    ),
+                )
+                return targets, TARGET_REASON_AWAY
+            return TargetTemps(heat=eco_heat, cool=eco_cool), TARGET_REASON_AWAY
 
         # 3. Schedule / comfort / eco
         targets = self._resolve_schedule_targets(room, settings, schedule_blocks, schedule_entity_id)
         if room_vacant:
-            return cap_to_eco(
-                targets,
-                room.get("eco_heat", room.get("eco_temp", DEFAULT_ECO_HEAT)),
-                room.get("eco_cool", DEFAULT_ECO_COOL),
-            )
-        return targets
+            capped = self._cap_vacant(room, targets)
+            # Only an empty room that actually lowered the schedule is worth naming
+            return capped, TARGET_REASON_VACANT if capped != targets else ""
+        return targets, ""
+
+    @staticmethod
+    def _cap_vacant(room: dict, targets: TargetTemps) -> TargetTemps:
+        return cap_to_eco(
+            targets,
+            room.get("eco_heat", room.get("eco_temp", DEFAULT_ECO_HEAT)),
+            room.get("eco_cool", DEFAULT_ECO_COOL),
+        )
+
+    def _schedule_targets_at_home(
+        self,
+        room: dict,
+        settings: dict,
+        schedule_blocks: dict | None,
+        schedule_entity_id: str | None,
+        room_vacant: bool,
+    ) -> TargetTemps:
+        """What step 3 would resolve if someone were home, the bound for the away level."""
+        targets = self._resolve_schedule_targets(room, settings, schedule_blocks, schedule_entity_id)
+        return self._cap_vacant(room, targets) if room_vacant else targets
 
     def _resolve_schedule_targets(
         self,
@@ -2506,6 +3238,17 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 self.async_add_binary_sensor_entities(_create_room_binary_sensors(self, area_id))
                 self._binary_sensor_entity_areas.add(area_id)
 
+        # Not removed on save either, like the cover entities
+        if (
+            has_air_quality_sensor(room)
+            and area_id not in self._air_quality_entity_areas
+            and self.async_add_binary_sensor_entities
+        ):
+            from .binary_sensor import RoomMindAirQualitySensor
+
+            self.async_add_binary_sensor_entities([RoomMindAirQualitySensor(self, area_id)])
+            self._air_quality_entity_areas.add(area_id)
+
         await self.async_request_refresh()
 
     async def async_turn_room_off(self, area_id: str) -> None:
@@ -2555,6 +3298,284 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             except Exception:  # noqa: BLE001
                 _LOGGER.warning("Room '%s': releasing the valve of '%s' failed", area_id, entity_id, exc_info=True)
 
+    def _note_confidence_days(self, room_states: dict[str, dict]) -> None:
+        """Daily confidence snapshot per learned room for the analytics model chart."""
+        day = dt_util.now().date().isoformat()
+        known = set(self._model_manager.get_room_ids())
+        for area_id, rs in room_states.items():
+            if area_id in known:
+                self._model_manager.get_estimator(area_id).note_confidence_day(day, bool(rs.get("mpc_active")))
+
+    def _evaluate_air_quality(self, area_id: str, room: dict) -> dict[str, Any]:
+        """CO2/VOC readings and whether the air is bad, with hysteresis (#267).
+
+        Judged whatever climate control does: the binary sensor and the hint are a measurement,
+        like the mold risk. Without a VOC threshold the VOC reading is shown, not judged.
+        """
+        now = time.time()
+        result = dict(_NO_AIR_QUALITY)
+        bad: list[str] = []
+        # A run RoomMind started before a restart or reload: its air was bad then, unless it ran for humidity
+        venting = self._ventilation.is_running(
+            room.get("ventilation_entity") or ""
+        ) and not self._humidity.vented_before(area_id)
+        for kind, threshold in (
+            ("co2", room.get("co2_threshold") or DEFAULT_CO2_THRESHOLD),
+            ("voc", room.get("voc_threshold")),
+        ):
+            sensor = room.get(f"{kind}_sensor")
+            if not sensor:
+                continue
+            value = read_sensor_value(self.hass, sensor, area_id, kind.upper())
+            result[kind] = value
+            if self._air_quality.evaluate(area_id, kind, value, threshold, now, assume_bad=venting):
+                bad.append(kind)
+        result["air_quality_bad"] = bool(bad)
+        result["air_quality_reason"] = bad[0] if bad else None
+        return result
+
+    def _evaluate_humidity(
+        self,
+        area_id: str,
+        room: dict,
+        current_temp: float | None,
+        current_humidity: float | None,
+        control_active: bool,
+    ) -> dict[str, Any]:
+        """Whether the room is past its humidity limits, with hysteresis (#518, #526).
+
+        Judged before any device control of the cycle, whatever climate control does (like the air
+        quality), so device control later in the cycle can use ``humidity_high``. Ventilation for
+        humidity only under climate control and while the outdoor air is drier, if an outdoor
+        humidity sensor tells.
+        """
+        result = dict(_NO_HUMIDITY_CONTROL)
+        if not humidity_regulated(room):
+            self._humidity.remove_room(area_id)
+            return result
+        low, high = humidity_limits(room)
+        # A device RoomMind runs since before a restart or reload for this room's humidity: the room
+        # was past its limit then. The ventilation only if it ran for humidity, not for CO2/VOC
+        assume = None
+        if self._humidity_devices.is_running(room.get("humidifier_entity") or "") and low is not None:
+            assume = HUMIDITY_LOW
+        elif high is not None and (
+            self._humidity_devices.is_running(room.get("dehumidifier_entity") or "")
+            or (
+                self._humidity.vented_before(area_id)
+                and self._ventilation.is_running(room.get("ventilation_entity") or "")
+            )
+            or bool(self._ac_dry.running_eids(area_id))
+        ):
+            assume = HUMIDITY_HIGH
+        level = self._humidity.evaluate(area_id, current_humidity, low, high, time.time(), assume=assume)
+        result["humidity_high"] = level == HUMIDITY_HIGH
+        result["humidity_low"] = level == HUMIDITY_LOW
+        controlled = control_active and room.get("climate_control_enabled", True)
+        if level == HUMIDITY_HIGH and room.get("ventilation_entity") and controlled:
+            dries = self._humidity.ventilation_dries(
+                area_id, current_temp, current_humidity, self.outdoor_temp_effective, self.outdoor_humidity
+            )
+            result["humidity_ventilate"] = dries
+            result["humidity_vent_blocked"] = not dries
+        else:
+            self._humidity.stop_venting(area_id)
+        return result
+
+    async def _async_process_ac_dry(
+        self,
+        area_id: str,
+        room: dict,
+        settings: dict,
+        controller: MPCController,
+        targets: TargetTemps,
+        *,
+        mode: str,
+        too_humid: bool,
+        has_external_sensor: bool,
+        climate_active: bool,
+        waiting_for_data: bool,
+        window_open: bool,
+        force_off: bool,
+        current_temp: float | None,
+        compressor_forced_on: set[str],
+        blocked_eids: set[str],
+    ) -> AcDryRoomResult:
+        """Run the room's ACs in dry while it is too humid and needs neither heating nor cooling (#440).
+
+        Only with a room sensor (in Managed mode the unit regulates itself, idle means nothing),
+        an upper humidity limit, the room's ``ac_dry_enabled`` (default on) and no dehumidifier
+        of the room's own that reads (that one is the tool the user picked; the AC steps in once
+        it was unavailable for some minutes), and only where the room may cool now: dry is a cooling cycle, so heat only rooms and an outdoor temperature
+        below the cooling minimum keep it off.
+        """
+        dehumidifier = room.get("dehumidifier_entity") or ""
+        dehumidifier_state = self.hass.states.get(dehumidifier) if dehumidifier else None
+        dehumidifier_reads = (
+            dehumidifier_state is not None and dehumidifier_state.state not in ("unavailable", "unknown")
+            if dehumidifier
+            else None
+        )
+        allowed = (
+            has_external_sensor
+            and humidity_regulated(room)
+            and humidity_limits(room)[1] is not None
+            and room.get("ac_dry_enabled", True)
+            and not force_off
+            and room.get("climate_mode", "auto") != CLIMATE_MODE_HEAT_ONLY
+        )
+        heat = controller.direct_target(MODE_HEATING, targets.heat) if targets.heat is not None else None
+        own_eids = set(get_all_entity_ids(room.get("devices", [])))
+        group_conflicts = (
+            {
+                eid: self._compressor_manager.conflicting_modes(eid, resting=False)
+                for eid in get_ac_eids(room.get("devices", []))
+            }
+            if climate_active
+            else {}
+        )
+        return await self._ac_dry.async_process_room(
+            area_id=area_id,
+            room=room,
+            mode=mode,
+            too_humid=too_humid,
+            allowed=allowed,
+            may_cool=controller.can_heat_cool()[1],
+            control_active=climate_active,
+            window_open=window_open,
+            dehumidifier_reads=dehumidifier_reads,
+            waiting=waiting_for_data,
+            room_temp=current_temp,
+            stop_temp=dry_stop_temp(heat, targets.cool, room.get("climate_mode", "auto")),
+            compressor_forced_on=compressor_forced_on,
+            blocked_eids=blocked_eids,
+            group_conflicts=group_conflicts,
+            can_start=lambda eid: (
+                self._compressor_manager.check_can_activate(eid)
+                and not self._held_by_uniform_group(eid, "cool", own_eids)
+            ),
+            # Coil dry runs after dry (it wetted the coil) and ends in the idle action
+            coil_dry_follows=lambda eid: get_coil_dry_config(room.get("devices", []), eid, settings).enabled,
+            switched_off=force_off,
+        )
+
+    async def _async_reconcile_ventilation(self, settings: dict, room_states: dict[str, dict]) -> None:
+        """Run each room's ventilation entity while its air is bad (#267).
+
+        Against the live store: a room deleted or an entity removed during the cycle no longer
+        claims its unit, which then goes off if RoomMind switched it on. Rooms under climate
+        control off claim nothing either (#36: nothing switched on; a unit RoomMind runs goes
+        off once). One entity in several rooms runs while any of them needs it. A room with an
+        upper humidity limit also wants it while too humid and the outdoor air dries (#526): one
+        controller for both, so neither trigger switches off what the other still needs.
+        """
+        rooms = rooms_with_area(self.hass, self.hass.data[DOMAIN]["store"].get_rooms())
+        wanted: dict[str, bool] = {}
+        if settings.get("climate_control_active", True):
+            for area_id, room in rooms.items():
+                entity_id = room.get("ventilation_entity")
+                if (
+                    not entity_id
+                    or not (has_air_quality_sensor(room) or humidity_regulated(room))
+                    or not room.get("climate_control_enabled", True)
+                ):
+                    continue
+                rs = room_states.get(area_id) or {}
+                bad = bool(rs.get("air_quality_bad")) or bool(rs.get("humidity_ventilate"))
+                wanted[entity_id] = wanted.get(entity_id, False) or bad
+        try:
+            await self._ventilation.async_reconcile(wanted, time.time())
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Ventilation control failed", exc_info=True)
+        for area_id, rs in room_states.items():
+            entity_id = (rooms.get(area_id) or {}).get("ventilation_entity")
+            rs["ventilation_active"] = bool(entity_id and self._ventilation.is_running(entity_id))
+        if self._ventilation.dirty:
+            await self.hass.data[DOMAIN]["store"].async_save_settings(
+                {"ventilation_state": self._ventilation.get_state()}
+            )
+            self._ventilation.dirty = False
+
+    async def _async_reconcile_humidity_devices(self, settings: dict, room_states: dict[str, dict]) -> None:
+        """Run each room's dehumidifier while too humid and its humidifier while too dry (#518).
+
+        Like the ventilation: against the live store, nothing for rooms under climate control off
+        (an owned device goes off once), an open window switches them off at once. Vacation and
+        presence do not matter: the limits guard the building, not a comfort target.
+        """
+        rooms = rooms_with_area(self.hass, self.hass.data[DOMAIN]["store"].get_rooms())
+        controlled = (
+            {a: r for a, r in rooms.items() if r.get("climate_control_enabled", True)}
+            if settings.get("climate_control_active", True)
+            else {}
+        )
+        wanted, blocked = humidity_device_claims(controlled, room_states, self.hass.states.get)
+        try:
+            await self._humidity_devices.async_reconcile(wanted, time.time(), blocked)
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Humidity device control failed", exc_info=True)
+        for area_id, rs in room_states.items():
+            room = rooms.get(area_id) or {}
+            for key, field in (
+                ("dehumidifier_active", "dehumidifier_entity"),
+                ("humidifier_active", "humidifier_entity"),
+            ):
+                entity_id = room.get(field)
+                rs[key] = bool(entity_id and humidity_regulated(room) and self._humidity_devices.is_running(entity_id))
+        changes: dict[str, Any] = {}
+        if self._humidity_devices.dirty:
+            changes["humidity_device_state"] = self._humidity_devices.get_state()
+        venting = self._humidity.venting_rooms()
+        if venting != self._humidity_vent_rooms_saved:
+            changes["humidity_vent_rooms"] = venting
+        if changes:
+            await self.hass.data[DOMAIN]["store"].async_save_settings(changes)
+            self._humidity_devices.dirty = False
+            self._humidity_vent_rooms_saved = venting
+
+    async def _async_reconcile_room_fans(self, settings: dict, room_states: dict[str, dict]) -> None:
+        """Run each room's fan while the room heats or cools, as set per room (#266).
+
+        Like the humidity devices: against the live store, nothing for rooms under climate control
+        off (an owned fan goes off once), an open window switches it off at once.
+        """
+        rooms = rooms_with_area(self.hass, self.hass.data[DOMAIN]["store"].get_rooms())
+        controlled = (
+            {a: r for a, r in rooms.items() if r.get("climate_control_enabled", True)}
+            if settings.get("climate_control_active", True)
+            else {}
+        )
+        now = time.time()
+        wanted, blocked = room_fan_claims(controlled, room_states, self._room_fan, now, self._room_fans.is_running)
+        try:
+            await self._room_fans.async_reconcile(wanted, now, blocked)
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Room fan control failed", exc_info=True)
+        for area_id, rs in room_states.items():
+            entity_id = (rooms.get(area_id) or {}).get("room_fan_entity")
+            rs["room_fan_active"] = bool(entity_id and self._room_fans.is_running(entity_id))
+        if self._room_fans.dirty:
+            await self.hass.data[DOMAIN]["store"].async_save_settings({"room_fan_state": self._room_fans.get_state()})
+            self._room_fans.dirty = False
+
+    async def _async_record_recent_temps(self, room_states: dict[str, dict]) -> None:
+        """Feed the short series the dashboard cards draw; seeded from the history once per room."""
+        now = time.time()
+        for area_id, rs in room_states.items():
+            if self.recent_temps.needs_seed(area_id) and self._history_store:
+                try:
+                    rows = await self.hass.async_add_executor_job(
+                        self._history_store.read_detail, area_id, RECENT_WINDOW_S
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Room '%s': reading recent history failed", area_id, exc_info=True)
+                    rows = []
+                self.recent_temps.seed(area_id, rows, now)
+            target = self.recent_temps.target_for(
+                area_id, rs.get("mode"), rs.get("heat_target"), rs.get("target_temp"), rs.get("cool_target")
+            )
+            self.recent_temps.add(area_id, now, rs.get("current_temp"), target)
+
     async def async_room_removed(self, area_id: str) -> None:
         """Remove a deleted room's entities, run state, model and history, then refresh."""
         self._forget_room(area_id)
@@ -2570,6 +3591,22 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         entities before HA has taken them down.
         """
         self._forget_room(area_id)
+
+    def _room_still_runs(self, area_id: str) -> bool:
+        """Whether a room just processed still has its area and its stored config.
+
+        A pause or delete while the room awaited a device already dropped its run state; what
+        the rest of its processing wrote back goes again, a deleted room's model with it.
+        """
+        store = self.hass.data[DOMAIN]["store"]
+        if store.get_room(area_id) is None:
+            self._forget_room(area_id)
+            self._model_manager.remove_room(area_id)
+            return False
+        if not rooms_with_area(self.hass, {area_id: {}}):
+            self._forget_room(area_id)
+            return False
+        return True
 
     async def _async_switch_resting_rooms_off(
         self, stored_rooms: dict[str, dict], running: dict[str, dict], settings: dict
@@ -2599,6 +3636,42 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             await self._async_switch_devices_off(area_id, devices, targets)
             await self._async_release_valves(area_id, devices, hand_back=False)
             await self._async_mark_rest_switched_off(area_id, True)
+
+    def note_room_deleted(self, area_id: str, room: dict) -> bool:
+        """Remember a room deleted in the panel, so the next cycle switches its devices off.
+
+        Returns False when RoomMind did not drive them (resting room already off, control off,
+        outdoor area), then nothing is sent. Not now: a cycle running at the same time could
+        still send the room's last command after it.
+        """
+        if room.get(REST_SWITCHED_OFF) or room.get("is_outdoor") or not room.get("climate_control_enabled", True):
+            return False
+        live = (self.rooms or {}).get(area_id, {})
+        targets = TargetTemps(heat=live.get("heat_target"), cool=live.get("cool_target"))
+        self._deleted_rooms_to_switch_off[area_id] = (room.get("devices", []), targets)
+        return True
+
+    async def _async_switch_deleted_rooms_off(self, settings: dict) -> None:
+        """Switch the devices of rooms deleted since the last cycle off, as resting does (#494).
+
+        Global climate control off drops them unsent (#36): turning it on later must not reach
+        devices no room is configured for anymore. A room created again meanwhile keeps its devices.
+        Against the live store, not the cycle's snapshot: a delete while the cycle awaited the
+        forecast would still find the room there and skip it.
+        """
+        if not self._deleted_rooms_to_switch_off:
+            return
+        pending, self._deleted_rooms_to_switch_off = self._deleted_rooms_to_switch_off, {}
+        if not settings.get("climate_control_active", True):
+            return
+        running = rooms_with_area(self.hass, self.hass.data[DOMAIN]["store"].get_rooms())
+        driven = {eid for other in running.values() for eid in get_all_entity_ids(other.get("devices", []))}
+        for area_id, (devices, targets) in pending.items():
+            if area_id in running:
+                continue
+            own = [d for d in devices if d.get("entity_id") not in driven]
+            await self._async_switch_devices_off(area_id, own, targets)
+            await self._async_release_valves(area_id, own, hand_back=False)
 
     async def _async_mark_rest_switched_off(self, area_id: str, value: bool) -> None:
         try:
@@ -2634,12 +3707,16 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._rooms_to_switch_off.discard(area_id)
         self._rooms_switched_off.discard(area_id)
         self._last_valid_temps.pop(area_id, None)
+        self.recent_temps.forget(area_id)
         self._had_valid_temp.discard(area_id)
         self._startup_guard_warned.discard(area_id)
         self._block_temp_warned = {k for k in self._block_temp_warned if k[0] != area_id}
         self._ekf_training.remove_room(area_id)
         self._pending_predictions.pop(area_id, None)
+        self._model_inputs.pop(area_id, None)
         self._residual_tracker.remove_room(area_id)
+        self._afterglow_reading.remove_room(area_id)
+        self._residual_learner.remove_room(area_id)
         self._rebound_tracker.remove_room(area_id)
         self._cover_orchestrator.remove_room(area_id)
         self._entity_areas.discard(area_id)
@@ -2650,9 +3727,16 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._switch_entity_areas.discard(area_id)
         self._climate_control_switch_areas.discard(area_id)
         self._binary_sensor_entity_areas.discard(area_id)
+        self._air_quality_entity_areas.discard(area_id)
+        self._air_quality.remove_room(area_id)
+        self._humidity.remove_room(area_id)
+        self._room_fan.remove_room(area_id)
         self._climate_entity_areas.discard(area_id)
         self._heat_source_states.pop(area_id, None)
         self._coil_dry_manager.remove_room(area_id)
+        self._room_solar.pop(area_id, None)
+        self._ac_dry.remove_room(area_id)
+        self._mold_manager.remove_room(area_id)
 
     def cleanup_orphaned_entities(self) -> None:
         """Remove entities that no longer match any registered entity type.
@@ -2692,6 +3776,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             if suffix in COVER_ENTITY_SUFFIXES and not rooms[area_id].get("covers"):
                 # Cover entity for a room without covers configured — orphaned.
                 to_remove.append(entity_entry.entity_id)
+            elif suffix in AIR_QUALITY_ENTITY_SUFFIXES and not has_air_quality_sensor(rooms[area_id]):
+                to_remove.append(entity_entry.entity_id)
 
         for eid in to_remove:
             _LOGGER.info("Removing orphaned entity: %s", eid)
@@ -2706,6 +3792,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._model_manager.remove_room(area_id)
         self._ekf_training.last_temps.pop(area_id, None)
         self._residual_tracker.clear_room(area_id)
+        self._residual_learner.remove_room(area_id)
+        self._afterglow_reading.remove_room(area_id)
 
     def reset_thermal_all(self) -> list[str]:
         """Reset all thermal models. Returns list of affected room IDs."""
@@ -2715,10 +3803,12 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._cover_orchestrator.set_model_manager(self._model_manager)
         self._ekf_training.last_temps.clear()
         self._residual_tracker.clear_all()
+        self._residual_learner.clear_all()
+        self._afterglow_reading = AfterglowReading()
         return room_ids
 
-    def boost_learning(self, area_id: str) -> int:
-        """Boost EKF covariance for a room. Returns n_observations."""
+    def boost_learning(self, area_id: str) -> int | None:
+        """Boost EKF covariance for a room. Returns n_observations, None without a model."""
         return self._model_manager.boost_learning(area_id)
 
     def clear_cover_override(self, area_id: str) -> None:
@@ -2741,17 +3831,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         rooms_config: dict[str, dict],
         settings: dict,
     ) -> list[str]:
-        """Collect room modes for rooms containing group member devices."""
-        return [commanded for _, _, commanded in self._iter_member_rooms(members, room_states, rooms_config, settings)]
-
-    def _iter_member_rooms(
-        self,
-        members: list[str],
-        room_states: dict[str, dict],
-        rooms_config: dict[str, dict],
-        settings: dict,
-    ) -> Iterator[tuple[str, dict, str]]:
-        """Yield (area_id, room state, commanded mode) for rooms containing group member devices.
+        """Collect room modes for rooms containing group member devices.
 
         When heat-source orchestration is active for a room, the room is
         only counted if the orchestration decision includes this group's
@@ -2760,8 +3840,10 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         room with thermostats heats through its TRVs alone (#476).
         """
         if not settings.get("climate_control_active", True):
-            return
+            return []
         member_set = set(members)
+        modes: list[str] = []
+        drying = False
         for area_id, room in rooms_config.items():
             if not room.get("climate_control_enabled", True):
                 continue
@@ -2773,24 +3855,60 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             rs = room_states.get(area_id)
             if not rs:
                 continue
-            commanded = rs.get("commanded_mode", rs.get("mode", MODE_IDLE))
-
-            # Orchestration filter (heating only): skip this room when its
-            # active heat sources don't include this group's device types.
-            if commanded == MODE_HEATING and ac_heating_excluded(room):
-                if not room_contributes_to_group(room.get("devices", []), member_set, "primary"):
-                    continue
-            elif (
-                commanded == MODE_HEATING
-                and room.get("heat_source_orchestration", False)
-                and not room_contributes_to_group(
-                    room.get("devices", []),
-                    member_set,
-                    rs.get("active_heat_sources"),
+            commanded = rs.get("group_wanted_mode") or rs.get("commanded_mode", rs.get("mode", MODE_IDLE))
+            if commanded == MODE_IDLE and member_set & set(rs.get("ac_dry_entities") or ()):
+                drying = True
+            if rs.get("managed_follows_group"):
+                # Its heating is a placeholder: it counts with what its units do or read against its band
+                doing = {
+                    self._managed_vote(self.hass.states.get(e), rs.get("heat_target"), rs.get("cool_target"))
+                    for e in device_eids & member_set
+                }
+                commanded = (
+                    MODE_HEATING if MODE_HEATING in doing else MODE_COOLING if MODE_COOLING in doing else MODE_IDLE
                 )
+
+            # Heating only: skip this room when its active heat sources don't
+            # include this group's device types.
+            if commanded == MODE_HEATING and not room_contributes_to_group(
+                room.get("devices", []), member_set, self._heating_sources(room, rs)
             ):
                 continue
 
+            modes.append(commanded)
+        # A unit in dry needs the outdoor unit cooling, but never against a room that heats (#440)
+        if drying and MODE_HEATING not in modes:
+            modes.append(MODE_COOLING)
+        return modes
+
+    def _iter_member_rooms(
+        self,
+        members: list[str],
+        room_states: dict[str, dict],
+        rooms_config: dict[str, dict],
+        settings: dict,
+    ) -> Iterator[tuple[str, dict, str]]:
+        """Yield (area_id, room state, commanded mode) of the controlled rooms holding a group member.
+
+        Same filter as _collect_member_room_modes for heating: a room whose active heat
+        sources leave this group's devices out does not count (#168, #476).
+        """
+        if not settings.get("climate_control_active", True):
+            return
+        member_set = set(members)
+        for area_id, room in rooms_config.items():
+            if not room.get("climate_control_enabled", True) or room.get("is_outdoor", False):
+                continue
+            if not ({d.get("entity_id", "") for d in room.get("devices", [])} & member_set):
+                continue
+            rs = room_states.get(area_id)
+            if not rs:
+                continue
+            commanded = rs.get("group_wanted_mode") or rs.get("commanded_mode", rs.get("mode", MODE_IDLE))
+            if commanded == MODE_HEATING and not room_contributes_to_group(
+                room.get("devices", []), member_set, self._heating_sources(room, rs)
+            ):
+                continue
             yield area_id, rs, commanded
 
     def _ensure_heating_sensors(self) -> None:
@@ -2813,17 +3931,6 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         """Forget the learned boiler rates of a group (saved with the next cycle)."""
         self._release_manager.reset_thermal(group_id)
         self._thermal_save_count = 0
-
-    def _member_room_count(self, members: list[str], rooms_config: dict[str, dict]) -> int:
-        """Number of controlled rooms that contain a member of the group."""
-        member_set = set(members)
-        return sum(
-            1
-            for room in rooms_config.values()
-            if room.get("climate_control_enabled", True)
-            and not room.get("is_outdoor", False)
-            and {d.get("entity_id", "") for d in room.get("devices", [])} & member_set
-        )
 
     async def _async_control_release_entities(
         self,
@@ -2957,6 +4064,140 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             }
         return status
 
+    @staticmethod
+    def _delivering_eids(room: dict, mode: str, heat_source_plan: HeatSourcePlan | None) -> list[str]:
+        """Devices that bring the room its heating or cooling this cycle."""
+        devices = room.get("devices", [])
+        if mode == MODE_COOLING:
+            return get_ac_eids(devices)
+        if heat_source_plan is not None and heat_source_plan.commands:
+            return [c.entity_id for c in heat_source_plan.commands if c.active]
+        return get_trv_eids(devices) if ac_heating_excluded(room) else get_all_entity_ids(devices)
+
+    @staticmethod
+    def _member_room_count(members: list[str], rooms_config: dict[str, dict]) -> int:
+        """Controlled rooms holding a device of the group: rooms needed never asks for more (at least 1)."""
+        member_set = set(members)
+        count = sum(
+            1
+            for room in rooms_config.values()
+            if not room.get("is_outdoor", False)
+            and room.get("climate_control_enabled", True)
+            and member_set & {d.get("entity_id", "") for d in room.get("devices", [])}
+        )
+        return max(1, count)
+
+    def _managed_vote(self, state: Any, heat_target: float | None, cool_target: float | None) -> str:
+        """A Managed unit's vote in its uniform-mode group: what it does, else its reading against the band (#533)."""
+        if state is None:
+            return MODE_IDLE
+        action = state.attributes.get("hvac_action")
+        if action in ("heating", "preheating"):
+            return MODE_HEATING
+        if action in ("cooling", "drying"):
+            return MODE_COOLING
+        reading = state.attributes.get("current_temperature")
+        if reading is None:
+            return MODE_IDLE
+        try:
+            temp = ha_temp_to_celsius(self.hass, float(reading))
+        except (TypeError, ValueError):
+            return MODE_IDLE
+        if cool_target is not None and temp > cool_target:
+            return MODE_COOLING
+        if heat_target is not None and temp < heat_target:
+            return MODE_HEATING
+        return MODE_IDLE
+
+    def _seed_uniform_modes(self) -> None:
+        """After a restart, read the way each uniform-mode group ran from its master or units (#533)."""
+        for gid, group in self._compressor_manager.get_groups().items():
+            state = self._compressor_manager.get_state(gid)
+            if not group.enforce_uniform_mode or state is None or state.last_mode_action is not None:
+                continue
+            # A master kept in heat at its off temperature tells nothing about the way the group ran
+            master_reads = group.master_entity and not (
+                group.off_mode == MASTER_OFF_MODE_TEMPERATURE
+                and group.on_temperature is not None
+                and group.off_temperature is not None
+            )
+            units = ([group.master_entity] if master_reads else []) + list(group.members)
+            modes = [_uniform_mode(self.hass.states.get(e)) for e in units]
+            for action in ("heat", "cool"):
+                if action in modes or (action == "cool" and "dry" in modes):
+                    self._compressor_manager.seed_last_mode(gid, action)
+                    break
+
+    def _held_by_uniform_group(self, eid: str, action: str, own_eids: set[str]) -> bool:
+        """Whether a uniform-mode group keeps ``eid`` from running ``action`` (#533).
+
+        Against the applied group action, against the one it is turning to (a master refusing
+        or delaying the switch), and while another member still runs the other way. A unit in
+        its min run in the wanted mode finishes it.
+        """
+        gid = self._compressor_manager.get_group_for_entity(eid)
+        group = self._compressor_manager.get_groups().get(gid) if gid is not None else None
+        state = self._compressor_manager.get_state(gid) if gid is not None else None
+        if gid is None or group is None or state is None or not group.enforce_uniform_mode:
+            return False
+        enforced = self._compressor_manager.get_enforced_action(eid)
+        conflicting = self._compressor_manager.conflicting_modes(eid, resting=False)
+        claimed = self._uniform_claims.get(gid)
+        held = (
+            (enforced in UNIFORM_MODE_CONFLICTS and enforced != action)
+            or action in conflicting
+            or (claimed is not None and claimed != action)
+        )
+        if not held and enforced != action:
+            held = self._uniform_switch_pending(gid, group, action, own_eids, clear=False)
+        if held and self._compressor_manager.check_must_stay_active(eid):
+            # Its own min run in the wanted mode goes on; in the other mode the caller holds it there
+            current = _uniform_mode(self.hass.states.get(eid))
+            held = current is not None and current != action
+        if not held:
+            # A later room this cycle must not start the other way before any state shows it
+            self._uniform_claims[gid] = action
+        return held
+
+    def _uniform_switch_pending(
+        self, gid: str, group: CompressorGroupConfig, action: str, skip: set[str], *, clear: bool = True
+    ) -> bool:
+        """A member outside ``skip`` still runs the mode ``action`` conflicts with, and the wait is not over (#533).
+
+        Only the master step (``clear``) ends the wait: a room skipping its own unit sees nothing busy
+        where the master step still waits for that unit.
+        """
+        conflicting = UNIFORM_MODE_CONFLICTS.get(action, frozenset())
+        state = self._compressor_manager.get_state(gid)
+        ignored = state.switch_ignored if state is not None else {}
+        modes = {m: _uniform_mode(self.hass.states.get(m)) for m in group.members if m not in skip}
+        for m, mode in modes.items():
+            if m in ignored and ignored[m] != mode:
+                del ignored[m]  # changed its mode: counts again, with a fresh wait
+                self._compressor_manager.clear_switch_wait(gid)
+        busy = [m for m, mode in modes.items() if mode in conflicting and m not in ignored]
+        if not busy:
+            if clear:
+                self._compressor_manager.clear_switch_wait(gid)
+            return False
+        if any(self._compressor_manager.check_must_stay_active(m) for m in busy):
+            return True
+        if self._compressor_manager.switch_wait_over(gid, action):
+            # Waited once for these: they do not hold the next switch again
+            for m in busy:
+                ignored[m] = modes[m] or ""
+            return False
+        return True
+
+    @staticmethod
+    def _heating_sources(room: dict, room_state: dict) -> str | None:
+        """Which of a heating room's devices run, as `room_contributes_to_group` reads it."""
+        if ac_heating_excluded(room):
+            return "primary"
+        if room.get("heat_source_orchestration", False):
+            return room_state.get("active_heat_sources")
+        return None
+
     def _waiting_for_first_reading(self, area_id: str) -> bool:
         """True while a room has had no valid reading since startup, within the grace period."""
         return area_id not in self._had_valid_temp and time.monotonic() - self._startup_ts < MAX_SENSOR_STALENESS
@@ -3020,6 +4261,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             state = self.hass.states.get(eid)
             if state is not None and state.state not in ("off", "unavailable", "unknown"):
                 return
+            if self._ac_dry.is_running(eid):
+                return  # switched to dry this cycle, its state not shown yet
 
         member_set = set(group.members)
         wake_eid: str | None = None
@@ -3042,9 +4285,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             commanded = rs.get("commanded_mode", rs.get("mode", MODE_IDLE))
             if commanded == MODE_IDLE:
                 continue
-            for dev in room.get("devices", []):
+            devices = room.get("devices", [])
+            sources = self._heating_sources(room, rs) if commanded == MODE_HEATING else None
+            for dev in devices:
                 eid = dev.get("entity_id", "")
-                if eid not in member_set or eid in sitting_out:
+                if eid not in member_set or not room_contributes_to_group(devices, {eid}, sources):
                     continue
                 zone_state = self.hass.states.get(eid)
                 if zone_state and "fan_only" in (zone_state.attributes.get("hvac_modes") or []):
@@ -3054,16 +4299,23 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 break
 
         if not wake_eid:
-            # A resting room's device would be woken with no cycle to switch it off again (#494)
+            # A device of a resting room (#494) or of a room without control (#36)
+            # would be woken with no cycle to switch it off again
             stored = self.hass.data[DOMAIN]["store"].get_rooms()
-            resting = {
+            known = {
                 eid
-                for area_id, room in stored.items()
-                if area_id not in rooms_config
+                for room in (*stored.values(), *rooms_config.values())
                 for eid in get_all_entity_ids(room.get("devices", []))
-            } - {eid for room in rooms_config.values() for eid in get_all_entity_ids(room.get("devices", []))}
+            }
+            controlled = {
+                eid
+                for room in rooms_config.values()
+                if room.get("climate_control_enabled", True) and not room.get("is_outdoor", False)
+                for eid in get_all_entity_ids(room.get("devices", []))
+            }
+            unruled = known - controlled
             for eid in group.members:
-                if eid in sitting_out or eid in resting:
+                if eid in sitting_out or eid in unruled:
                     continue
                 zone_state = self.hass.states.get(eid)
                 if zone_state and "fan_only" in (zone_state.attributes.get("hvac_modes") or []):
@@ -3078,14 +4330,18 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             return
 
         try:
-            await self.hass.services.async_call(
+            await async_device_call(
+                self.hass,
                 "climate",
                 "set_hvac_mode",
                 {"entity_id": wake_eid, "hvac_mode": "fan_only"},
-                blocking=True,
-                context=make_roommind_context(),
             )
-            self._compressor_manager.update_member(wake_eid, True)
+            # Only a room's own cycle reports the zone stopped again; a zone of no room
+            # would stay a running member for good and cancel the group's min run
+            if any(wake_eid in get_all_entity_ids(r.get("devices", [])) for r in rooms_config.values()):
+                self._compressor_manager.update_member(wake_eid, True)
+            else:
+                self._woken_zones[group.id] = wake_eid
             _LOGGER.debug(
                 "Master '%s' (group '%s'): pre-activated zone '%s' (fan_only)",
                 group.master_entity,
@@ -3101,6 +4357,29 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 exc_info=True,
             )
 
+    async def _async_release_woken_zone(self, gid: str, rooms_config: dict[str, dict]) -> None:
+        """Switch a zone of no room off again that was woken for the master, once the master is idle.
+
+        No room cycle ever sends that zone anything, so without this it ran fan_only for good.
+        Left alone when a room took the zone over or someone switched it to another mode.
+        """
+        eid = self._woken_zones.pop(gid, None)
+        if eid is None or any(eid in get_all_entity_ids(r.get("devices", [])) for r in rooms_config.values()):
+            return
+        state = self.hass.states.get(eid)
+        if state is None or state.state != "fan_only":
+            return
+        try:
+            await async_device_call(
+                self.hass,
+                "climate",
+                "set_hvac_mode",
+                {"entity_id": eid, "hvac_mode": "off"},
+            )
+        except Exception:  # noqa: BLE001
+            self._woken_zones.setdefault(gid, eid)
+            _LOGGER.warning("Group '%s': failed to switch woken zone '%s' off", gid, eid, exc_info=True)
+
     async def _async_control_master_devices(
         self,
         room_states: dict[str, dict],
@@ -3113,6 +4392,9 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         Groups with only action_script (no master_entity) get script-only mode.
         """
         if not settings.get("climate_control_active", True):
+            for gid in self._compressor_manager.get_groups():
+                self._compressor_manager.set_desired_action(gid, None)
+                self._compressor_manager.clear_delay(gid)
             return
         for gid, group in self._compressor_manager.get_groups().items():
             if not group.master_entity and not group.action_script and not group.enforce_uniform_mode:
@@ -3133,7 +4415,9 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                             group.master_entity,
                             group.name,
                         )
+                        self._compressor_manager.note_master_readable(gid, False)
                         continue
+                    self._compressor_manager.note_master_readable(gid, True)
 
                 # 2. Collect member room modes
                 modes = self._collect_member_room_modes(
@@ -3149,27 +4433,48 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     group.conflict_resolution,
                     self.outdoor_temp_effective,
                     settings.get("outdoor_heating_max", DEFAULT_OUTDOOR_HEATING_MAX),
+                    min(group.min_rooms, self._member_room_count(group.members, rooms_config)),
                 )
+
+                self._compressor_manager.set_desired_action(gid, new_action)
 
                 # Startup guard: don't idle the master while a member room is
                 # still waiting for its first temperature reading.
                 if new_action == "idle" and self._any_member_room_waiting(group.members, rooms_config):
                     continue
 
+                # Start delay / run-on: a switch the rooms want waits, a wish that returns switches nothing
+                new_action, wait = self._compressor_manager.delayed_action(gid, new_action)
+                if wait > 0:
+                    self._schedule_master_delay_refresh(gid, wait)
+
+                # All in the same mode: master and script switch only once no unit runs the other way (#533)
+                if (
+                    group.enforce_uniform_mode
+                    and new_action != (self._compressor_manager.get_state(gid) or CompressorGroupState()).master_action
+                    and self._uniform_switch_pending(gid, group, new_action, set())
+                ):
+                    _LOGGER.debug(
+                        "Group '%s': switch to %s waits for units still in the other mode",
+                        group.name,
+                        new_action,
+                    )
+                    continue
+
                 # 4. Get previous state for transition detection
                 state = self._compressor_manager.get_state(gid)
                 prev_action = state.master_action if state else None
+                if new_action == prev_action:
+                    self._compressor_manager.clear_switch_wait(gid)
 
-                # 5. Control master climate entity (when configured)
-                if has_master:
+                # 5. Control the master entity (when configured)
+                if has_master and master_state is not None:
                     # Min-run/min-off guard: prevent master short-cycling
                     if not self._compressor_manager.check_master_can_switch(gid, new_action):
                         continue
 
-                    resolved_mode = self._resolve_master_hvac_mode(group.master_entity, new_action)
-
-                    # Skip when mode is unsupported
-                    if resolved_mode is None:
+                    target = self._master_target(group, new_action)
+                    if target is None:
                         if new_action != "idle":
                             _LOGGER.warning(
                                 "Master '%s' (group '%s'): cannot resolve mode for action '%s', skipping",
@@ -3179,9 +4484,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                             )
                         continue
 
-                    # Redundancy check — compare resolved mode with actual entity state
-                    if master_state is not None and master_state.state == resolved_mode:
+                    # Redundancy check — compare with the entity's actual state
+                    if self._master_matches(master_state, target):
                         self._compressor_manager.set_master_action(gid, new_action)
+                        if new_action == "idle":
+                            await self._async_release_woken_zone(gid, rooms_config)
                         # Still call script if action changed
                         if new_action != prev_action and group.action_script:
                             await self._call_action_script(group, state, new_action)
@@ -3189,30 +4496,20 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
                     # Pre-activate a zone for ducted multi-zone systems where
                     # the outdoor unit requires at least one active zone (#135).
-                    if new_action != "idle" and (prev_action is None or prev_action == "idle"):
+                    # Not into fan_only for a uniform-mode group that starts heating (#533).
+                    if (
+                        new_action != "idle"
+                        and (prev_action is None or prev_action == "idle")
+                        and not (
+                            group.enforce_uniform_mode and "fan_only" in UNIFORM_MODE_CONFLICTS.get(new_action, ())
+                        )
+                    ):
                         await self._async_wake_member_zone(group, room_states, rooms_config)
 
-                    # Send climate command
-                    try:
-                        await self.hass.services.async_call(
-                            "climate",
-                            "set_hvac_mode",
-                            {
-                                "entity_id": group.master_entity,
-                                "hvac_mode": resolved_mode,
-                            },
-                            blocking=True,
-                            context=make_roommind_context(),
-                        )
-                    except Exception:  # noqa: BLE001
-                        _LOGGER.warning(
-                            "Master '%s' (group '%s'): failed to set hvac_mode '%s'",
-                            group.master_entity,
-                            group.name,
-                            resolved_mode,
-                            exc_info=True,
-                        )
+                    if not await self._async_command_master(group, master_state, target):
                         continue  # don't update state on failed command
+                    if new_action == "idle":
+                        await self._async_release_woken_zone(gid, rooms_config)
 
                 # 6. Call action script on transition
                 if new_action != prev_action and group.action_script:
@@ -3236,6 +4533,176 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     group.name,
                     exc_info=True,
                 )
+
+    def _master_target(self, group: CompressorGroupConfig, action: str) -> tuple[str, float | None] | None:
+        """State the master entity should be in for *action*: (mode or on/off, setpoint or None).
+
+        A switch or input_boolean is on for heat and cool. A climate master gets the
+        mode, heating with its on temperature; off sets its off temperature first, or,
+        with off mode "temperature", keeps the heat mode at the off temperature (not after
+        cooling). The off temperature counts only together with an on temperature.
+        None when the climate master supports no fitting mode.
+        """
+        if group.master_domain != "climate":
+            return ("off" if action == "idle" else "on", None)
+        if action == "heat":
+            mode = self._resolve_master_hvac_mode(group.master_entity, "heat")
+            return (mode, group.on_temperature) if mode else None
+        if action == "idle":
+            # Without an on temperature the off one would stay on the thermostat when heating starts
+            off_temperature = group.off_temperature if group.on_temperature is not None else None
+            keep_heat = self._master_keeps_heat(group, off_temperature)
+            mode = self._resolve_master_hvac_mode(group.master_entity, "heat" if keep_heat else "idle")
+            # The off temperature is a heating setpoint: a unit that cooled is only switched off
+            if not keep_heat and self._master_cooled(group):
+                off_temperature = None
+            return (mode, off_temperature) if mode else None
+        mode = self._resolve_master_hvac_mode(group.master_entity, action)
+        return (mode, None) if mode else None
+
+    def _master_keeps_heat(self, group: CompressorGroupConfig, off_temperature: float | None) -> bool:
+        """Off mode "temperature": idle keeps the heat mode at the off temperature.
+
+        Only for a thermostat that takes a setpoint, and only after it last heated, or, before
+        RoomMind sent it heat or cool (startup), when it cannot cool at all: a heat pump that
+        cooled is switched off.
+        """
+        if group.off_mode != MASTER_OFF_MODE_TEMPERATURE or off_temperature is None:
+            return False
+        state = self.hass.states.get(group.master_entity)
+        modes = state.attributes.get("hvac_modes", []) if state is not None else []
+        if state is None or not _takes_setpoint(state) or "heat" not in modes:
+            return False
+        if _uniform_mode(state) in _MASTER_COOLING_MODES:
+            return False
+        group_state = self._compressor_manager.get_state(group.id)
+        last = group_state.master_last_active if group_state is not None else None
+        if last is not None:
+            return last == "heat"
+        return not any(m in modes for m in ("cool", "heat_cool", "auto"))
+
+    def _master_cooled(self, group: CompressorGroupConfig) -> bool:
+        """Whether the master last ran cooling: sent cool last, or sits in a cooling mode."""
+        group_state = self._compressor_manager.get_state(group.id)
+        if group_state is not None and group_state.master_last_active == "cool":
+            return True
+        return _uniform_mode(self.hass.states.get(group.master_entity)) in _MASTER_COOLING_MODES
+
+    def _master_setpoint(self, state: Any, temperature: float) -> float:
+        """*temperature* (stored in °C) in HA's unit, within the master thermostat's min_temp/max_temp."""
+        value = celsius_to_ha_temp(self.hass, temperature)
+        for bound, pick in (("min_temp", max), ("max_temp", min)):
+            try:
+                value = pick(value, float(state.attributes[bound]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        return value
+
+    def _master_matches(self, state: Any, target: tuple[str, float | None]) -> bool:
+        """True when the master entity already is in *target* (a switched-off climate ignores its setpoint).
+
+        The setpoint matches within half the thermostat's step, which rounds what it is sent.
+        """
+        mode, temperature = target
+        if state.state != mode:
+            return False
+        # A thermostat without a setpoint, or one not reporting it (a range in heat_cool): resending changes nothing
+        if (
+            temperature is None
+            or mode == "off"
+            or not _takes_setpoint(state)
+            or state.attributes.get("temperature") is None
+        ):
+            return True
+        try:
+            step = float(
+                state.attributes.get("target_temp_step") or (1.0 if ha_temp_unit_str(self.hass) == "°F" else 0.5)
+            )
+            current = float(state.attributes.get("temperature"))
+            return abs(current - self._master_setpoint(state, temperature)) <= max(
+                MASTER_TEMPERATURE_TOLERANCE, step / 2
+            )
+        except (TypeError, ValueError):
+            return False
+
+    async def _async_command_master(
+        self, group: CompressorGroupConfig, state: Any, target: tuple[str, float | None]
+    ) -> bool:
+        """Send the master entity into *target*.
+
+        Returns False when switching it failed. A setpoint the thermostat refuses does not
+        undo the switch: it is warned about once and tried again on the next change.
+        """
+        mode, temperature = target
+        entity_id = group.master_entity
+        domain = group.master_domain
+        if domain != "climate":
+            return await self._async_master_call(group, domain, "turn_off" if mode == "off" else "turn_on", {})
+        setpoint = None if temperature is None else self._master_setpoint(state, temperature)
+        needs_setpoint = temperature is not None and not self._master_matches(state, (state.state, temperature))
+        if mode == "off":
+            if state.state == "off":
+                return True
+            # The setpoint first: many thermostats take none while off
+            if needs_setpoint:
+                await self._async_master_call(
+                    group, "climate", "set_temperature", {"temperature": setpoint}, quiet=True
+                )
+            return await self._async_master_call(group, "climate", "set_hvac_mode", {"hvac_mode": "off"})
+        if state.state != mode and not await self._async_master_call(
+            group, "climate", "set_hvac_mode", {"hvac_mode": mode}
+        ):
+            return False
+        if setpoint is not None and (state.state != mode or needs_setpoint):
+            await self._async_master_call(group, "climate", "set_temperature", {"temperature": setpoint}, quiet=True)
+        _LOGGER.debug("Master '%s' (group '%s'): %s at %s", entity_id, group.name, mode, setpoint)
+        return True
+
+    async def _async_master_call(
+        self, group: CompressorGroupConfig, domain: str, service: str, data: dict, *, quiet: bool = False
+    ) -> bool:
+        """Call one service on the master; *quiet* warns about a failure only once per group."""
+        try:
+            await async_device_call(
+                self.hass,
+                domain,
+                service,
+                {"entity_id": group.master_entity, **data},
+            )
+        except Exception:  # noqa: BLE001
+            if not quiet or group.id not in self._master_setpoint_warned:
+                _LOGGER.warning(
+                    "Master '%s' (group '%s'): %s.%s %s failed",
+                    group.master_entity,
+                    group.name,
+                    domain,
+                    service,
+                    data,
+                    exc_info=True,
+                )
+                if quiet:
+                    self._master_setpoint_warned.add(group.id)
+            return False
+        if quiet:
+            self._master_setpoint_warned.discard(group.id)
+        return True
+
+    def _schedule_master_delay_refresh(self, group_id: str, seconds: float) -> None:
+        """Refresh when a group's start delay or run-on ends, so it switches to the second."""
+        if (old := self._master_delay_timers.pop(group_id, None)) is not None:
+            old()
+
+        async def _due(_now: Any) -> None:
+            self._master_delay_timers.pop(group_id, None)
+            await self.async_request_refresh()
+
+        self._master_delay_timers[group_id] = async_call_later(self.hass, seconds + 0.1, _due)
+
+    def cancel_master_delay_timers(self) -> None:
+        """Stop pending start delay / run-on refreshes (unload)."""
+        for cancel in self._master_delay_timers.values():
+            cancel()
+        self._master_delay_timers.clear()
 
     async def _call_action_script(
         self,

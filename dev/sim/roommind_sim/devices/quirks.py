@@ -62,7 +62,8 @@ def _temps(data: dict[str, Any]) -> list[float]:
 
 @register("reject_values")
 class RejectValues(Quirk):
-    """Device-side validation (#396 Dyson Kelvin range, #162 Sonoff rejects 0)."""
+    """Device-side validation (#396 Dyson Kelvin range, #162 Sonoff rejects 0). ``silent``: the
+    integration takes the call without error and the device keeps its setpoint (#619)."""
 
     def before_command(self, dev, service, data, now):  # noqa: ANN001, ANN201
         if service != "set_temperature":
@@ -70,7 +71,7 @@ class RejectValues(Quirk):
         message = self.p.get("message", "value rejected by device")
         for value in _temps(data):
             if value in [float(v) for v in self.p.get("values", [])]:
-                return CommandResult(False, message)
+                return CommandResult(True) if self.p.get("silent") else CommandResult(False, message)
             kelvin = self.p.get("kelvin_range")
             if kelvin and not (kelvin[0] <= dev.to_c(value) + 273.15 <= kelvin[1]):
                 return CommandResult(False, message)
@@ -240,3 +241,179 @@ class Rounding(Quirk):
 @register("off_unsupported")
 class OffUnsupported(Quirk):
     """Marker: the profile omits "off" from hvac_modes (#199); HA rejects the service."""
+
+
+@register("mode_switch_restores_setpoint")
+class ModeSwitchRestoresSetpoint(Quirk):
+    """Switched on from off, the device takes the new setpoint and falls back to the one it
+    had before ``delay_s`` later, also when the setpoint came right after the mode (tado X over
+    Matter: heat and 29 °C in the same second, 5 °C again 3 s later). A setpoint sent once
+    the fallback is through stays (the real unit kept the 29 sent again 5.5 min later)."""
+
+    def __init__(self, params: dict[str, Any]) -> None:
+        super().__init__(params)
+        self.before: tuple[str, float] | None = None
+        self.restore_at: float | None = None
+        self.restore_to: float | None = None
+
+    def before_command(self, dev, service, data, now):  # noqa: ANN001, ANN201
+        self.before = (dev.hvac_mode, dev.target)
+        return None
+
+    def after_command(self, dev, service, data, now, result):  # noqa: ANN001, ANN201
+        if not result.ok or self.before is None:
+            return
+        mode_before, target_before = self.before
+        if mode_before == "off" and dev.hvac_mode != "off":
+            self.restore_at = now + float(self.p.get("delay_s", 3))
+            self.restore_to = target_before
+
+    def on_step(self, dev, dt, now):  # noqa: ANN001, ANN201
+        if self.restore_at is not None and now >= self.restore_at:
+            if dev.hvac_mode != "off" and self.restore_to is not None:
+                dev.target = self.restore_to
+            self.restore_at = None
+
+    def snapshot(self):  # noqa: ANN201
+        return {"restore_at": self.restore_at, "restore_to": self.restore_to}
+
+    def restore(self, data):  # noqa: ANN001, ANN201
+        self.restore_at = data.get("restore_at")
+        self.restore_to = data.get("restore_to")
+
+
+@register("lost_off")
+class LostOff(Quirk):
+    """The off (and the setpoint sent right before it) never reaches the device, while HA shows
+    what the integration assumed after sending: "off" at the sent setpoint. The device runs on;
+    ``revert_after_s`` later its next report shows its own setpoint again, the mode stays "off"
+    (Zigbee2MQTT and a Tuya TRV that heated for 13 h behind "off"). From ``after_s`` after HA
+    start, the next ``count`` offs sent while the device is on are lost."""
+
+    def __init__(self, params: dict[str, Any]) -> None:
+        super().__init__(params)
+        self.lost = 0
+        self.shown: float | None = None
+        self.since: float | None = None
+        self.setpoint_sent: tuple[float, float] | None = None  # (time, setpoint before it)
+
+    def before_command(self, dev, service, data, now):  # noqa: ANN001, ANN201
+        if service == "set_temperature" and not data.get("hvac_mode"):
+            self.setpoint_sent = (now, dev.target)
+            return None
+        if service != "set_hvac_mode" or data.get("hvac_mode") != "off":
+            return None
+        if now - dev.boot_time < float(self.p.get("after_s", 0)) or self.lost >= int(self.p.get("count", 1)):
+            return None
+        if dev.hvac_mode == "off" and self.since is None:
+            return None
+        self.lost += 1
+        shown = dev.target
+        if self.setpoint_sent is not None and now - self.setpoint_sent[0] <= 2:
+            dev.target = self.setpoint_sent[1]
+        if self.since is None:
+            self.shown, self.since = shown, now
+        return CommandResult(True)
+
+    def after_command(self, dev, service, data, now, result):  # noqa: ANN001, ANN201
+        # An off that got through, or a switch-on: the integration shows the device again
+        mode = data.get("hvac_mode")
+        if self.since is not None and result.ok and (result.changed or mode not in (None, "off")):
+            self.shown = self.since = None
+
+    def transform_attributes(self, dev, attrs, now):  # noqa: ANN001, ANN201
+        if self.since is None:
+            return attrs
+        out = {**attrs, "hvac_mode": "off"}
+        if now - self.since < float(self.p.get("revert_after_s", 2200)):
+            out["temperature"] = self.shown
+        return out
+
+    def state_override(self, dev, now):  # noqa: ANN001, ANN201
+        return "off" if self.since is not None else None
+
+    def snapshot(self):  # noqa: ANN201
+        return {"lost": self.lost, "shown": self.shown, "since": self.since}
+
+    def restore(self, data):  # noqa: ANN001, ANN201
+        self.lost = data.get("lost", 0)
+        self.shown = data.get("shown")
+        self.since = data.get("since")
+
+
+@register("setpoint_limit")
+class SetpointLimit(Quirk):
+    """The device keeps a setpoint within its own ``min``..``max``, narrower than the range the
+    integration reports: a Daikin heats up to 31 while HA shows 7..35 (#620), a Gree takes 8 and
+    keeps 16 (#617). The integration shows the sent value for ``report_after_s`` first (0: it
+    reads the device back at once)."""
+
+    def __init__(self, params: dict[str, Any]) -> None:
+        super().__init__(params)
+        self.shown: float | None = None
+        self.held: float | None = None
+        self.until = 0.0
+
+    def after_command(self, dev, service, data, now, result):  # noqa: ANN001, ANN201
+        if not result.ok or service != "set_temperature" or data.get("temperature") is None:
+            return
+        sent = dev.target
+        kept = min(max(sent, float(self.p.get("min", dev.min_temp))), float(self.p.get("max", dev.max_temp)))
+        self.shown = None
+        if kept == sent:
+            return
+        dev.target = kept
+        if float(self.p.get("report_after_s", 0)) > 0:
+            self.shown, self.held = sent, kept
+            self.until = now + float(self.p["report_after_s"])
+
+    def transform_attributes(self, dev, attrs, now):  # noqa: ANN001, ANN201
+        if self.shown is None or now >= self.until or dev.target != self.held:
+            self.shown = None
+            return attrs
+        return {**attrs, "temperature": self.shown}
+
+    def snapshot(self):  # noqa: ANN201
+        return {"shown": self.shown, "held": self.held, "until": self.until}
+
+    def restore(self, data):  # noqa: ANN001, ANN201
+        self.shown, self.held = data.get("shown"), data.get("held")
+        self.until = data.get("until", 0.0)
+
+
+@register("write_cache")
+class WriteCache(Quirk):
+    """The integration shows a written setpoint as sent while the device keeps it on its own
+    ``device_step`` grid (``rounding`` floor or nearest) and reports that ``report_after_s``
+    later (ZHA: zigpy caches the written value, a SONOFF TRVZB answered 23.9 with 23.5; #589).
+    A turn on the device shows at once."""
+
+    def __init__(self, params: dict[str, Any]) -> None:
+        super().__init__(params)
+        self.shown: float | None = None
+        self.held: float | None = None
+        self.until = 0.0
+
+    def after_command(self, dev, service, data, now, result):  # noqa: ANN001, ANN201
+        if not result.ok or service != "set_temperature" or data.get("temperature") is None:
+            return
+        sent = float(data["temperature"])
+        step = float(self.p.get("device_step", 0.5))
+        cells = sent / step + 1e-9
+        kept = (cells // 1 if self.p.get("rounding", "floor") == "floor" else round(cells)) * step
+        dev.target = round(min(max(kept, dev.min_temp), dev.max_temp), 2)
+        self.shown, self.held = sent, dev.target
+        self.until = now + float(self.p.get("report_after_s", 60))
+
+    def transform_attributes(self, dev, attrs, now):  # noqa: ANN001, ANN201
+        if self.shown is None or now >= self.until or dev.target != self.held:
+            self.shown = None
+            return attrs
+        return {**attrs, "temperature": self.shown}
+
+    def snapshot(self):  # noqa: ANN201
+        return {"shown": self.shown, "held": self.held, "until": self.until}
+
+    def restore(self, data):  # noqa: ANN001, ANN201
+        self.shown, self.held = data.get("shown"), data.get("held")
+        self.until = data.get("until", 0.0)

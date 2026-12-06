@@ -75,6 +75,12 @@ def test_unique_id_and_entity_id(mock_coordinator):
     assert entity.entity_id == "climate.roommind_living_room_override"
 
 
+def test_deprecated_override_entity_is_disabled_for_new_rooms(mock_coordinator):
+    """New registry entries of the deprecated override entity start disabled (#238)."""
+    coordinator, _ = mock_coordinator
+    assert RoomMindOverrideClimate(coordinator, "living_room").entity_registry_enabled_default is False
+
+
 def test_hvac_mode_off_when_no_override(mock_coordinator):
     """hvac_mode returns OFF when no override is set."""
     coordinator, store = mock_coordinator
@@ -478,7 +484,9 @@ async def test_async_setup_entry_creates_entities_for_all_rooms():
 
     async_add_entities = MagicMock()
 
-    await async_setup_entry(hass, entry, async_add_entities)
+    with patch("custom_components.roommind.climate.entity_platform.async_get_current_platform") as platform:
+        await async_setup_entry(hass, entry, async_add_entities)
+    platform.return_value.async_register_entity_service.assert_called_once()
 
     assert coordinator.async_add_climate_entities is async_add_entities
     async_add_entities.assert_called_once()
@@ -506,7 +514,9 @@ async def test_async_setup_entry_no_rooms():
 
     async_add_entities = MagicMock()
 
-    await async_setup_entry(hass, entry, async_add_entities)
+    with patch("custom_components.roommind.climate.entity_platform.async_get_current_platform") as platform:
+        await async_setup_entry(hass, entry, async_add_entities)
+    platform.return_value.async_register_entity_service.assert_called_once()
 
     async_add_entities.assert_not_called()
 

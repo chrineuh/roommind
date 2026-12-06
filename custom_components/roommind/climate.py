@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any, cast
 
+import voluptuous as vol
 from homeassistant.components.climate import (
     ATTR_HVAC_MODE,
     ATTR_TARGET_TEMP_HIGH,
@@ -20,15 +22,16 @@ from homeassistant.components.climate import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, PRECISION_TENTHS, UnitOfTemperature
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import area_registry as ar
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.temperature import display_temp
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
     CLIMATE_MODE_AUTO,
@@ -50,9 +53,16 @@ from .const import (
 from .control.mpc_controller import check_acs_can_heat
 from .coordinator import RoomMindCoordinator, _get_area_name
 from .deprecation import warn_deprecated_use
-from .utils.area_utils import rooms_with_area
+from .utils.area_utils import assign_area_once, rooms_with_area
 from .utils.device_utils import get_ac_eids, get_trv_eids
-from .utils.schedule_utils import band_in_force, mask_override_band, next_schedule_change, override_preset_band
+from .utils.schedule_utils import (
+    band_in_force,
+    mask_override_band,
+    override_hold_until,
+    override_preset_band,
+    override_until_for_room,
+    without_temporary_shifts,
+)
 
 _CLIMATE_MODE_TO_HVAC = {
     CLIMATE_MODE_AUTO: HVACMode.HEAT_COOL,
@@ -68,6 +78,23 @@ _OVERRIDE_TO_PRESET: dict[str, str] = {
     OVERRIDE_CUSTOM: PRESET_MANUAL,
 }
 _PRESET_TO_OVERRIDE: dict[str, str] = {PRESET_COMFORT: OVERRIDE_BOOST, PRESET_ECO: OVERRIDE_ECO}
+
+# Action for automations: an override on the room climate entity with a chosen end
+SERVICE_SET_OVERRIDE = "set_override"
+ATTR_PRESET = "preset"
+ATTR_DURATION = "duration"
+ATTR_UNTIL = "until"
+ATTR_UNTIL_NEXT_CHANGE = "until_next_change"
+SET_OVERRIDE_SCHEMA: dict[Any, Any] = {
+    vol.Optional(ATTR_PRESET): vol.In([PRESET_COMFORT, PRESET_ECO]),
+    vol.Optional(ATTR_TEMPERATURE): vol.Coerce(float),
+    vol.Optional(ATTR_TARGET_TEMP_LOW): vol.Coerce(float),
+    vol.Optional(ATTR_TARGET_TEMP_HIGH): vol.Coerce(float),
+    vol.Exclusive(ATTR_DURATION, "override_end"): cv.positive_time_period,
+    vol.Exclusive(ATTR_UNTIL, "override_end"): cv.datetime,
+    # Not exclusive: the action UI may send it as false next to a duration or a time
+    vol.Optional(ATTR_UNTIL_NEXT_CHANGE): cv.boolean,
+}
 
 
 def _create_room_climates(
@@ -94,6 +121,16 @@ async def async_setup_entry(
         coordinator._climate_entity_areas.add(area_id)
     if entities:
         async_add_entities(entities)
+
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(SERVICE_SET_OVERRIDE, SET_OVERRIDE_SCHEMA, _async_handle_set_override)
+
+
+async def _async_handle_set_override(entity: ClimateEntity, call: ServiceCall) -> None:
+    """Route roommind.set_override to the room climate entity, the old override entity has no such action."""
+    if not isinstance(entity, RoomMindRoomClimate):
+        raise ServiceValidationError(f"{entity.entity_id} does not support roommind.{SERVICE_SET_OVERRIDE}")
+    await entity.async_set_override_with_end(dict(call.data))
 
 
 def _current_band(coordinator: RoomMindCoordinator, area_id: str, room: dict) -> tuple[float | None, float | None]:
@@ -146,10 +183,34 @@ def _fill_auto_band(heat: float | None, cool: float | None, room: dict) -> tuple
     return heat, cool
 
 
-class RoomMindOverrideClimate(CoordinatorEntity, ClimateEntity):
+class _RoomPerWrite:
+    """One room copy per state write: the properties read the room a dozen times, each a deep copy."""
+
+    _room_snapshot: dict | None = None
+    _in_write = False
+    _load_room: Callable[[], dict | None]  # the subclass's read from the store
+
+    @callback
+    def async_write_ha_state(self) -> None:
+        self._room_snapshot = self._load_room()
+        self._in_write = True
+        try:
+            super().async_write_ha_state()  # type: ignore[misc]
+        finally:
+            self._in_write = False
+            self._room_snapshot = None
+
+    def _stored_room(self) -> dict | None:
+        """The room as the store has it now; during a state write the copy taken for it."""
+        return self._room_snapshot if self._in_write else self._load_room()
+
+
+class RoomMindOverrideClimate(_RoomPerWrite, CoordinatorEntity, ClimateEntity):
     """Climate entity for room override control."""
 
     _attr_has_entity_name = True
+    # Deprecated (#238): only rooms set up before 2.0 keep it enabled; HA applies this to new registry entries only
+    _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:thermometer-alert"
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
@@ -185,10 +246,13 @@ class RoomMindOverrideClimate(CoordinatorEntity, ClimateEntity):
         self.coordinator.clear_override_seed(self._area_id)
         await self.coordinator.async_request_refresh()
 
-    def _room(self) -> dict | None:
+    def _load_room(self) -> dict | None:
         store = self.coordinator.hass.data[DOMAIN]["store"]
         room: dict | None = store.get_room(self._area_id)
         return room
+
+    def _room(self) -> dict | None:
+        return self._stored_room()
 
     def _climate_mode(self) -> str:
         room = self._room()
@@ -340,11 +404,12 @@ class RoomMindOverrideClimate(CoordinatorEntity, ClimateEntity):
         await self._request_refresh()
 
 
-class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
+class RoomMindRoomClimate(_RoomPerWrite, CoordinatorEntity, ClimateEntity):
     """The room as one thermostat: mode, presets, target band and what RoomMind is doing (#238).
 
-    Changing the target or picking a preset sets an override that holds until the
-    active schedule's next change, like a thermostat's temporary hold.
+    Changing the target or picking a preset sets an override that holds for the room's
+    override duration: by default until the active schedule's next change, like a
+    thermostat's temporary hold.
     """
 
     _attr_has_entity_name = True
@@ -369,27 +434,17 @@ class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
 
     @callback
     def _assign_area_once(self) -> None:
-        """Put the entity into its room's area the first time it appears (area cards, Assist).
-
-        Marked in the entity's registry options, so an area the user removes or changes stays that way.
-        """
-        registry = er.async_get(self.hass)
-        entry = registry.async_get(self.entity_id)
-        if entry is None:
-            return
-        options = dict(entry.options.get(DOMAIN, {}))
-        if options.get("area_assigned"):
-            return
-        if entry.area_id is None and ar.async_get(self.hass).async_get_area(self._area_id) is not None:
-            registry.async_update_entity(self.entity_id, area_id=self._area_id)
-        registry.async_update_entity_options(self.entity_id, DOMAIN, {**options, "area_assigned": True})
+        assign_area_once(self.hass, self.entity_id, self._area_id, DOMAIN)
 
     def _store(self) -> Any:
         return self.coordinator.hass.data[DOMAIN]["store"]
 
-    def _room(self) -> dict:
+    def _load_room(self) -> dict | None:
         room: dict | None = self._store().get_room(self._area_id)
-        return room or {}
+        return room
+
+    def _room(self) -> dict:
+        return self._stored_room() or {}
 
     def _live(self) -> dict:
         live: dict = ((self.coordinator.data or {}).get("rooms") or {}).get(self._area_id) or {}
@@ -476,15 +531,13 @@ class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
         return float(val) if isinstance(val, (int, float)) else None
 
     def _band(self) -> tuple[float | None, float | None]:
-        """The band the room is held at, without mold prevention (not part of the user's band)."""
+        """The band the room is held at, without mold prevention and price shift (not the user's band)."""
         room = self._room()
         if self._override_in_force():
             heat, cool = room.get("override_heat"), room.get("override_cool")
         else:
             live = self._live()
-            heat, cool = live.get("heat_target"), live.get("cool_target")
-            if heat is not None and live.get("mold_prevention_active"):
-                heat -= live.get("mold_prevention_delta") or 0
+            heat, cool = without_temporary_shifts(live.get("heat_target"), live.get("cool_target"), live)
         if self._climate_mode() == CLIMATE_MODE_AUTO:
             # The dual slider sends both sides, HA rejects a call with only one of them
             return _fill_auto_band(heat, cool, room)
@@ -534,18 +587,20 @@ class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
             "presence_away": bool(live.get("presence_away", False)),
             "occupancy_vacant": bool(live.get("occupancy_vacant", False)),
             "vacation": vacation_until is not None and time.time() < vacation_until,
+            # cheap / normal / expensive, None without a price source
+            "price_level": live.get("price_level"),
         }
 
-    async def _async_set_override(self, heat: float | None, cool: float | None, override_type: str) -> None:
+    async def _async_set_override(
+        self, heat: float | None, cool: float | None, override_type: str, end: dict | None = None
+    ) -> None:
+        """Store the override; *end* sets override_until, default the room's override duration."""
         heat, cool = mask_override_band(heat, cool, self._climate_mode())
+        if end is None:
+            end = {"override_until": override_until_for_room(self.coordinator.hass, self._room())}
         await self._store().async_update_room(
             self._area_id,
-            {
-                "override_heat": heat,
-                "override_cool": cool,
-                "override_until": next_schedule_change(self.coordinator.hass, self._room()),
-                "override_type": override_type,
-            },
+            {"override_heat": heat, "override_cool": cool, "override_type": override_type, **end},
         )
         self.coordinator.clear_override_seed(self._area_id)
         self.async_write_ha_state()
@@ -581,7 +636,7 @@ class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
         return all(abs(shown(want, PRECISION_TENTHS) - shown(have, precision)) < tolerance for want, have in known)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Hold the given target until the schedule changes next."""
+        """Hold the given target for the room's override duration."""
         hvac_mode = kwargs.pop(ATTR_HVAC_MODE, None)
         if hvac_mode is not None:
             # HA passes it through unchecked here, unlike the set_hvac_mode service
@@ -598,7 +653,7 @@ class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
             await self._async_set_override(*band, OVERRIDE_CUSTOM)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        """Comfort/eco hold until the next schedule change, manual holds the band in force, none returns to the schedule."""
+        """Comfort/eco hold for the override duration, manual holds the band in force, none returns to the schedule."""
         if preset_mode == PRESET_MANUAL:
             heat, cool = self._band()
             if self.preset_mode != PRESET_MANUAL and (heat is not None or cool is not None):
@@ -615,6 +670,84 @@ class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
         self.coordinator.clear_override_seed(self._area_id)
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
+
+    def _override_end_from_call(self, data: dict[str, Any]) -> dict | None:
+        """Turn the end of a set_override call into store fields, None = the room's default end."""
+        if data.get(ATTR_UNTIL_NEXT_CHANGE):
+            if data.get(ATTR_DURATION) is not None or data.get(ATTR_UNTIL) is not None:
+                raise ServiceValidationError("set only one of duration, until and until_next_change")
+            return {"override_until": override_hold_until(self.coordinator.hass, self._room())}
+        duration: timedelta | None = data.get(ATTR_DURATION)
+        if duration is not None:
+            if duration.total_seconds() <= 0:
+                raise ServiceValidationError("duration must be longer than zero")
+            return {"override_until": time.time() + duration.total_seconds()}
+        until: datetime | None = data.get(ATTR_UNTIL)
+        if until is not None:
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=dt_util.get_default_time_zone())
+            ts = until.timestamp()
+            if ts <= time.time():
+                raise ServiceValidationError("until must lie in the future")
+            return {"override_until": ts}
+        return None
+
+    async def async_set_override_with_end(self, data: dict[str, Any]) -> None:
+        """Set an override from an automation with its own end (roommind.set_override).
+
+        Targets come from a preset, from temperatures like set_temperature, or, with
+        neither, the band in force is held (an active override keeps its type), so a
+        call with only an end extends or shortens what is running. The end is a
+        duration, a point in time or the next schedule change; without one the room's
+        override duration applies.
+        """
+        room = self._room()
+        if room.get("is_outdoor", False):
+            raise ServiceValidationError(f"{self.entity_id} is an outdoor room without control")
+        preset = data.get(ATTR_PRESET)
+        # Given in the HA unit system like climate.set_temperature, stored in °C
+        ha_unit = self.coordinator.hass.config.units.temperature_unit
+        temps = {
+            k: TemperatureConverter.convert(data[k], ha_unit, UnitOfTemperature.CELSIUS)
+            for k in (ATTR_TEMPERATURE, ATTR_TARGET_TEMP_LOW, ATTR_TARGET_TEMP_HIGH)
+            if k in data
+        }
+        if preset is not None and temps:
+            raise ServiceValidationError("set either a preset or temperatures, not both")
+        for value in temps.values():
+            if not MIN_TARGET_TEMP <= value <= MAX_TARGET_TEMP:
+                raise ServiceValidationError(
+                    f"temperatures must lie between {MIN_TARGET_TEMP} and {MAX_TARGET_TEMP} °C, got {value:.1f} °C"
+                )
+        end = self._override_end_from_call(data)
+        heat: float | None
+        cool: float | None
+        if preset is not None:
+            override_type = _PRESET_TO_OVERRIDE[preset]
+            heat, cool = override_preset_band(room, override_type)
+        elif temps:
+            band = _band_from_temperature_call(
+                temps, self._climate_mode(), lambda: _current_band(self.coordinator, self._area_id, room), room
+            )
+            if band is None:
+                raise ServiceValidationError(f"{self.entity_id} cannot take these temperatures in its climate mode")
+            heat, cool = band
+            override_type = OVERRIDE_CUSTOM
+        else:
+            heat, cool = self._band()
+            if heat is None and cool is None:
+                raise ServiceValidationError(f"{self.entity_id} has no target in force to hold")
+            override_type = (room.get("override_type") if self._override_in_force() else None) or OVERRIDE_CUSTOM
+            if self._override_in_force():
+                # Only the end changes: presence_ends_override stays armed as it was
+                end = {
+                    **(end or {"override_until": override_until_for_room(self.coordinator.hass, room)}),
+                    "override_home_seen": room.get("override_home_seen", False),
+                }
+        heat, cool = mask_override_band(heat, cool, self._climate_mode())
+        if heat is not None and cool is not None and cool < heat:
+            raise ServiceValidationError("the cooling target must be at least the heating target")
+        await self._async_set_override(heat, cool, override_type, end)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Off switches the room's devices off and stops control; heat/cool/heat_cool pick the climate mode."""
@@ -635,6 +768,7 @@ class RoomMindRoomClimate(CoordinatorEntity, ClimateEntity):
                 if climate_mode == CLIMATE_MODE_AUTO:
                     heat, cool = _fill_auto_band(heat, cool, room)
                 changes["override_heat"], changes["override_cool"] = mask_override_band(heat, cool, climate_mode)
+                changes["override_home_seen"] = room.get("override_home_seen", False)
         await self._store().async_update_room(self._area_id, changes)
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
